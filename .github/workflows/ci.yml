@@ -52,7 +52,7 @@ jobs:
             go build -trimpath -o dist/skewsim-linux-arm64 ./cmd/skewsim
 
       - name: Upload binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: skewsim-phase1-binaries
           path: dist/
