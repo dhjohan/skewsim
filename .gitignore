@@ -1,0 +1,17 @@
+# Build output
+/dist/
+/skewsim
+/skewsim.exe
+
+# Local run artifacts
+/.skewsim/
+*.local.log
+
+# Dependency and tool caches
+/.cache/
+/.gocache/
+
+# Editor state
+.idea/
+.vscode/
+.DS_Store

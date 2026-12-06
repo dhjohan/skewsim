@@ -1,0 +1,8 @@
+- [0001 — Go orchestrator and Git CLI execution](0001-go-orchestrator-and-git-cli.md)
+- [0002 — Explicit base and target revisions](0002-explicit-base-and-target-revisions.md)
+- [0003 — Deployment-policy-driven matrix applicability](0003-deployment-policy-matrix-applicability.md)
+- [0004 — Conservative Tier 0 gate](0004-conservative-tier-zero-gate.md)
+- [0005 — Temporary-index dirty-tree capture](0005-temporary-index-dirty-tree-capture.md)
+- [0006 — Checkout-index snapshot materialization](0006-checkout-index-snapshot-materialization.md)
+- [0007 — Versioned multi-finding reports](0007-versioned-multi-finding-reports.md)
+- [0008 — Phase 1 does not emit runtime PASS](0008-no-runtime-pass-in-phase-one.md)

@@ -1,0 +1,263 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://deployskew.com/schemas/report-1.json",
+  "title": "skewsim Phase 1 report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "runId",
+    "status",
+    "coverage",
+    "source",
+    "gate",
+    "matrixContract",
+    "findings",
+    "timings",
+    "summary",
+    "startedAt",
+    "completedAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "runId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "PASS",
+        "FAIL",
+        "INCONCLUSIVE",
+        "SKIPPED",
+        "ERROR",
+        "CANCELLED"
+      ]
+    },
+    "coverage": {
+      "enum": [
+        "tier-0-diff-gate",
+        "full-runtime-matrix",
+        "reduced-runtime-verification"
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dirtyTree",
+        "changedFiles",
+        "excludedFiles"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string"
+        },
+        "baseCommit": {
+          "type": "string"
+        },
+        "targetCommit": {
+          "type": "string"
+        },
+        "targetTree": {
+          "type": "string"
+        },
+        "dirtyTree": {
+          "type": "boolean"
+        },
+        "changedFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "excludedFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "decision",
+        "skipped",
+        "fullRunRequired"
+      ],
+      "properties": {
+        "decision": {
+          "enum": [
+            "RUN_REQUIRED",
+            "SKIPPED_NO_SCHEMA_TOUCH"
+          ]
+        },
+        "matchedRules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skipped": {
+          "type": "boolean"
+        },
+        "fullRunRequired": {
+          "type": "boolean"
+        }
+      }
+    },
+    "matrixContract": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cell",
+          "applicability",
+          "reason"
+        ],
+        "properties": {
+          "cell": {
+            "enum": [
+              "base-application/base-database",
+              "base-application/target-database",
+              "target-application/base-database",
+              "target-application/target-database"
+            ]
+          },
+          "applicability": {
+            "enum": [
+              "applicable",
+              "not-applicable"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "severity": {
+            "enum": [
+              "info",
+              "warning",
+              "blocker"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "untrustedMessage": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "value"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "timings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "phase",
+          "milliseconds"
+        ],
+        "properties": {
+          "phase": {
+            "type": "string",
+            "minLength": 1
+          },
+          "milliseconds": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "unsupported": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "findings",
+        "changedFiles",
+        "excludedFiles",
+        "requiredCells",
+        "notApplicableCells"
+      ],
+      "properties": {
+        "findings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changedFiles": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "excludedFiles": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requiredCells": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "notApplicableCells": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "startedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "completedAt": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+# Phase 1 review ownership.
+* @dhjohan
+
+# Domain contracts and report schema require maintainer review.
+/internal/domain/ @dhjohan
+/internal/report/ @dhjohan
+docs/schemas/ @dhjohan
+docs/adr/ @dhjohan
+
+# Git snapshot safety requires maintainer review.
+/internal/source/ @dhjohan
+
+# Security-sensitive sanitization requires maintainer review.
+/internal/sanitize/ @dhjohan
+SECURITY.md @dhjohan
+.github/CODEOWNERS @dhjohan

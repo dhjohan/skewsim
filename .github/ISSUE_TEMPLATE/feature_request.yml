@@ -1,0 +1,31 @@
+name: Feature request
+about: Propose a Phase 2+ capability or integration
+title: "feat: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What decision or failure mode is this feature meant to improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the behavior, configuration, report fields, and failure modes.
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Trust boundary
+      description: Which repository-controlled code or data does this touch, and how is it isolated?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: What golden cases and tests prove the feature works and fails safely?

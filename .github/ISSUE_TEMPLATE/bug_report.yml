@@ -1,0 +1,41 @@
+name: Bug report
+about: Report an incorrect result, crash, cleanup failure, or repository mutation
+title: "bug: "
+labels: [bug]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and the expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Include a minimal repository or fixture, skewsim command, configuration, and relevant report. Redact secrets.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: skewsim version
+      placeholder: v0.1.0-phase1
+    validations:
+      required: true
+  - type: textarea
+    id: repository-state
+    attributes:
+      label: Git state
+      description: Base revision, target selector, staged/unstaged/untracked changes, submodules, LFS, and platform.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety checks
+      options:
+        - label: The caller's working tree/index was unchanged after the run.
+        - label: No credentials or secrets appeared in output or artifacts.
+        - label: No temporary resources remained after completion or cancellation.
