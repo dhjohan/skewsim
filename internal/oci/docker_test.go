@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/docker/docker/api/types/mount"
+	"github.com/moby/moby/api/types/mount"
 )
 
 func TestConsumePullOutputSuccess(t *testing.T) {
@@ -94,6 +94,20 @@ func TestDockerMountsMapsAndValidates(t *testing.T) {
 	}
 }
 
+func TestZeroDockerRuntimeFailsClosed(t *testing.T) {
+	runtime := &DockerRuntime{}
+	ctx := context.Background()
+	if _, err := runtime.EnsureImage(ctx, ImageSpec{Reference: "alpine:3.20"}); !IsKind(err, FailureRuntimeUnavailable) {
+		t.Errorf("EnsureImage error = %v, want FailureRuntimeUnavailable", err)
+	}
+	if err := runtime.StartContainer(ctx, "container-id"); !IsKind(err, FailureRuntimeUnavailable) {
+		t.Errorf("StartContainer error = %v, want FailureRuntimeUnavailable", err)
+	}
+	if _, err := runtime.WaitContainer(ctx, "container-id"); !IsKind(err, FailureRuntimeUnavailable) {
+		t.Errorf("WaitContainer error = %v, want FailureRuntimeUnavailable", err)
+	}
+}
+
 func TestNewDockerDoesNotContactDaemon(t *testing.T) {
 	runtime, err := NewDocker(DockerOptions{Host: "unix:///definitely-not-a-real-docker.sock"})
 	if err != nil {
@@ -115,7 +129,10 @@ func TestCreateContainerRejectsUnsafeDefinitions(t *testing.T) {
 
 	unsafe := []ContainerSpec{
 		{Name: "container", Image: "image", Privileged: true},
-		{Name: "container", Image: "image", NetworkMode: "host"},
+		{Name: "container", Image: "image", NetworkMode: "host", MemoryBytes: 1, PidsLimit: 1, CPUs: 1},
+		{Name: "container", Image: "image", MemoryBytes: 0, PidsLimit: 1, CPUs: 1},
+		{Name: "container", Image: "image", MemoryBytes: 1, PidsLimit: 0, CPUs: 1},
+		{Name: "container", Image: "image", MemoryBytes: 1, PidsLimit: 1, CPUs: 0},
 		{Name: "container", Image: "image", Mounts: []MountSpec{{Type: MountBind, Source: "/source", Target: "/target", BindPropagation: "rshared"}}},
 	}
 	for i, spec := range unsafe {

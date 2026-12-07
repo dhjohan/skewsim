@@ -199,8 +199,8 @@ func apiVersionAtLeast(current, minimum string) (bool, error) {
 
 func parseAPIVersion(value string) (int, int, error) {
 	parts := strings.Split(strings.TrimSpace(value), ".")
-	if len(parts) < 2 {
-		return 0, 0, fmt.Errorf("expected major.minor")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("expected exactly major.minor")
 	}
 	major, err := strconv.Atoi(parts[0])
 	if err != nil || major < 0 {

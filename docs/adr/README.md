@@ -8,3 +8,4 @@
 - [0008 — Phase 1 does not emit runtime PASS](0008-no-runtime-pass-in-phase-one.md)
 - [0009 — Trusted orchestrator and Docker-first runtime abstraction](0009-docker-first-runtime-abstraction.md)
 - [0010 — Run lifecycle and runtime safety remediation](0010-run-and-runtime-safety-remediation.md)
+- [0011 — Docker SDK modularization](0011-docker-sdk-modularization.md)

@@ -191,6 +191,8 @@ func TestAPIVersionComparison(t *testing.T) {
 		{"2.0", "1.99", false},
 		{"1.40", "1.41", true},
 		{"1.9", "1.10", true},
+		{"1.41.0", "1.41", true},
+		{"1.41.x", "1.41", true},
 		{"", "1.41", true},
 		{"broken", "1.41", true},
 	}

@@ -11,12 +11,9 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/api/types/volume"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -39,12 +36,11 @@ var _ Runtime = (*DockerRuntime)(nil)
 func NewDocker(opts DockerOptions) (*DockerRuntime, error) {
 	clientOpts := []client.Opt{
 		client.FromEnv,
-		client.WithAPIVersionNegotiation(),
 	}
 	if strings.TrimSpace(opts.Host) != "" {
 		clientOpts = append(clientOpts, client.WithHost(opts.Host))
 	}
-	cli, err := client.NewClientWithOpts(clientOpts...)
+	cli, err := client.New(clientOpts...)
 	if err != nil {
 		return nil, NewError(FailureRuntimeUnavailable, "create Docker client", err)
 	}
@@ -62,20 +58,31 @@ func (d *DockerRuntime) Close() error {
 	return d.client.Close()
 }
 
+// runtime returns the initialized Docker client or a classified error. Every
+// exported operation uses this guard so a zero-value adapter cannot panic.
+func (d *DockerRuntime) runtime(operation string) (*client.Client, error) {
+	if d == nil || d.client == nil {
+		return nil, NewError(FailureRuntimeUnavailable, operation, errors.New("Docker runtime is not initialized"))
+	}
+	return d.client, nil
+}
+
 // Probe validates daemon connectivity and captures security capabilities.
 func (d *DockerRuntime) Probe(ctx context.Context) (RuntimeInfo, error) {
-	if d == nil || d.client == nil {
-		return RuntimeInfo{}, NewError(FailureRuntimeUnavailable, "probe", errors.New("Docker runtime is not initialized"))
+	cli, err := d.runtime("probe")
+	if err != nil {
+		return RuntimeInfo{}, err
 	}
 
-	ping, err := d.client.Ping(ctx)
+	ping, err := cli.Ping(ctx, client.PingOptions{})
 	if err != nil {
 		return RuntimeInfo{}, NewError(FailureRuntimeUnavailable, "ping Docker daemon", err)
 	}
-	info, err := d.client.Info(ctx)
+	infoResult, err := cli.Info(ctx, client.InfoOptions{})
 	if err != nil {
 		return RuntimeInfo{}, NewError(FailureRuntimeUnavailable, "query Docker daemon info", err)
 	}
+	info := infoResult.Info
 
 	osType := info.OSType
 	if osType == "" {
@@ -107,8 +114,12 @@ func (d *DockerRuntime) EnsureImage(ctx context.Context, spec ImageSpec) (ImageI
 	if strings.TrimSpace(spec.Reference) == "" {
 		return ImageInfo{}, NewError(FailureImageInspect, "validate image", errors.New("image reference is required"))
 	}
+	cli, err := d.runtime("ensure image")
+	if err != nil {
+		return ImageInfo{}, err
+	}
 
-	inspect, err := d.client.ImageInspect(ctx, spec.Reference)
+	inspectResult, err := cli.ImageInspect(ctx, spec.Reference)
 	if err != nil {
 		if !errdefs.IsNotFound(err) {
 			return ImageInfo{}, NewError(FailureImageInspect, "inspect image "+spec.Reference, err)
@@ -116,11 +127,12 @@ func (d *DockerRuntime) EnsureImage(ctx context.Context, spec ImageSpec) (ImageI
 		if err := d.pullImage(ctx, spec); err != nil {
 			return ImageInfo{}, err
 		}
-		inspect, err = d.client.ImageInspect(ctx, spec.Reference)
+		inspectResult, err = cli.ImageInspect(ctx, spec.Reference)
 		if err != nil {
 			return ImageInfo{}, NewError(FailureImageInspect, "inspect pulled image "+spec.Reference, err)
 		}
 	}
+	inspect := inspectResult.InspectResponse
 
 	resolved := ImageInfo{
 		Reference:    spec.Reference,
@@ -151,15 +163,33 @@ func (d *DockerRuntime) EnsureImage(ctx context.Context, spec ImageSpec) (ImageI
 }
 
 func (d *DockerRuntime) pullImage(ctx context.Context, spec ImageSpec) error {
-	reader, err := d.client.ImagePull(ctx, spec.Reference, image.PullOptions{
-		Platform: spec.Platform,
-	})
+	cli, err := d.runtime("pull image")
+	if err != nil {
+		return err
+	}
+	pullOptions := client.ImagePullOptions{}
+	if spec.Platform != "" {
+		platformOS, platformArch, platformVariant, err := ParsePlatform(spec.Platform)
+		if err != nil {
+			return NewError(FailureImagePull, "validate pull platform "+spec.Reference, err)
+		}
+		pullOptions.Platforms = []ocispec.Platform{{
+			OS:           platformOS,
+			Architecture: platformArch,
+			Variant:      platformVariant,
+		}}
+	}
+
+	reader, err := cli.ImagePull(ctx, spec.Reference, pullOptions)
 	if err != nil {
 		return NewError(FailureImagePull, "pull image "+spec.Reference, err)
 	}
 	defer reader.Close()
 
 	if err := consumePullOutput(reader); err != nil {
+		return NewError(FailureImagePull, "pull image "+spec.Reference, err)
+	}
+	if err := reader.Wait(ctx); err != nil {
 		return NewError(FailureImagePull, "pull image "+spec.Reference, err)
 	}
 	return nil
@@ -278,7 +308,11 @@ func (d *DockerRuntime) CreateNetwork(ctx context.Context, spec NetworkSpec) (Re
 		driver = "bridge"
 	}
 	enableIPv6 := spec.EnableIPv6
-	response, err := d.client.NetworkCreate(ctx, spec.Name, network.CreateOptions{
+	cli, err := d.runtime("create network")
+	if err != nil {
+		return Resource{}, err
+	}
+	response, err := cli.NetworkCreate(ctx, spec.Name, client.NetworkCreateOptions{
 		Driver:     driver,
 		Internal:   spec.Internal,
 		EnableIPv6: &enableIPv6,
@@ -300,7 +334,11 @@ func (d *DockerRuntime) RemoveNetwork(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return NewError(FailureNetworkRemove, "validate network", errors.New("network ID is required"))
 	}
-	if err := d.client.NetworkRemove(ctx, id); err != nil && !errdefs.IsNotFound(err) {
+	cli, err := d.runtime("remove network")
+	if err != nil {
+		return err
+	}
+	if _, err := cli.NetworkRemove(ctx, id, client.NetworkRemoveOptions{}); err != nil && !errdefs.IsNotFound(err) {
 		return NewError(FailureNetworkRemove, "remove network "+id, err)
 	}
 	return nil
@@ -311,7 +349,11 @@ func (d *DockerRuntime) CreateVolume(ctx context.Context, spec VolumeSpec) (Reso
 	if strings.TrimSpace(spec.Name) == "" {
 		return Resource{}, NewError(FailureVolumeCreate, "validate volume", errors.New("volume name is required"))
 	}
-	created, err := d.client.VolumeCreate(ctx, volume.CreateOptions{
+	cli, err := d.runtime("create volume")
+	if err != nil {
+		return Resource{}, err
+	}
+	createdResult, err := cli.VolumeCreate(ctx, client.VolumeCreateOptions{
 		Name:       spec.Name,
 		Driver:     spec.Driver,
 		Labels:     cloneLabels(spec.Labels),
@@ -320,6 +362,7 @@ func (d *DockerRuntime) CreateVolume(ctx context.Context, spec VolumeSpec) (Reso
 	if err != nil {
 		return Resource{}, NewError(FailureVolumeCreate, "create volume "+spec.Name, err)
 	}
+	created := createdResult.Volume
 	return Resource{
 		Kind:   ObjectVolume,
 		ID:     created.Name,
@@ -333,7 +376,11 @@ func (d *DockerRuntime) RemoveVolume(ctx context.Context, name string, force boo
 	if strings.TrimSpace(name) == "" {
 		return NewError(FailureVolumeRemove, "validate volume", errors.New("volume name is required"))
 	}
-	if err := d.client.VolumeRemove(ctx, name, force); err != nil && !errdefs.IsNotFound(err) {
+	cli, err := d.runtime("remove volume")
+	if err != nil {
+		return err
+	}
+	if _, err := cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{Force: force}); err != nil && !errdefs.IsNotFound(err) {
 		return NewError(FailureVolumeRemove, "remove volume "+name, err)
 	}
 	return nil
@@ -363,6 +410,19 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 	if networkMode == "host" {
 		return Resource{}, NewError(FailureContainerCreate, "validate container network", errors.New("host network mode is not permitted"))
 	}
+	cli, err := d.runtime("create container")
+	if err != nil {
+		return Resource{}, err
+	}
+	if spec.MemoryBytes <= 0 {
+		return Resource{}, NewError(FailureContainerCreate, "validate container resources", errors.New("memory limit must be greater than zero"))
+	}
+	if spec.PidsLimit <= 0 {
+		return Resource{}, NewError(FailureContainerCreate, "validate container resources", errors.New("PID limit must be greater than zero"))
+	}
+	if spec.CPUs <= 0 {
+		return Resource{}, NewError(FailureContainerCreate, "validate container resources", errors.New("CPU limit must be greater than zero"))
+	}
 
 	var containerPlatform *ocispec.Platform
 	if spec.Platform != "" {
@@ -390,9 +450,8 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 		spec.SecurityOpt = append(append([]string(nil), spec.SecurityOpt...), "no-new-privileges:true")
 	}
 
-	response, err := d.client.ContainerCreate(
-		ctx,
-		&container.Config{
+	response, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{
 			Image:      spec.Image,
 			Cmd:        append([]string(nil), spec.Command...),
 			Entrypoint: append([]string(nil), spec.Entrypoint...),
@@ -403,7 +462,7 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 			OpenStdin:  false,
 			Tty:        false,
 		},
-		&container.HostConfig{
+		HostConfig: &container.HostConfig{
 			AutoRemove:     false,
 			NetworkMode:    container.NetworkMode(networkMode),
 			Privileged:     spec.Privileged,
@@ -418,10 +477,10 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 				PidsLimit: pidsLimit,
 			},
 		},
-		nil,
-		containerPlatform,
-		spec.Name,
-	)
+		NetworkingConfig: nil,
+		Platform:         containerPlatform,
+		Name:             spec.Name,
+	})
 	if err != nil {
 		return Resource{}, NewError(FailureContainerCreate, "create container "+spec.Name, err)
 	}
@@ -489,7 +548,11 @@ func (d *DockerRuntime) StartContainer(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return NewError(FailureContainerStart, "validate container", errors.New("container ID is required"))
 	}
-	if err := d.client.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
+	cli, err := d.runtime("start container")
+	if err != nil {
+		return err
+	}
+	if _, err := cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
 		return NewError(FailureContainerStart, "start container "+id, err)
 	}
 	return nil
@@ -500,7 +563,15 @@ func (d *DockerRuntime) WaitContainer(ctx context.Context, id string) (Container
 	if strings.TrimSpace(id) == "" {
 		return ContainerResult{}, NewError(FailureContainerWait, "validate container", errors.New("container ID is required"))
 	}
-	statusCh, errCh := d.client.ContainerWait(ctx, id, container.WaitConditionNotRunning)
+	cli, err := d.runtime("wait for container")
+	if err != nil {
+		return ContainerResult{}, err
+	}
+	waiter := cli.ContainerWait(ctx, id, client.ContainerWaitOptions{
+		Condition: container.WaitConditionNotRunning,
+	})
+	statusCh := waiter.Result
+	errCh := waiter.Error
 	select {
 	case <-ctx.Done():
 		return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, ctx.Err())
@@ -563,7 +634,11 @@ func (d *DockerRuntime) StopContainer(ctx context.Context, id string, grace time
 	if grace > 0 {
 		seconds = int(math.Ceil(grace.Seconds()))
 	}
-	if err := d.client.ContainerStop(ctx, id, container.StopOptions{
+	cli, err := d.runtime("stop container")
+	if err != nil {
+		return err
+	}
+	if _, err := cli.ContainerStop(ctx, id, client.ContainerStopOptions{
 		Signal:  "SIGTERM",
 		Timeout: &seconds,
 	}); err != nil && !errdefs.IsNotFound(err) {
@@ -577,7 +652,11 @@ func (d *DockerRuntime) KillContainer(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return NewError(FailureContainerStop, "validate container", errors.New("container ID is required"))
 	}
-	if err := d.client.ContainerKill(ctx, id, "SIGKILL"); err != nil && !errdefs.IsNotFound(err) {
+	cli, err := d.runtime("kill container")
+	if err != nil {
+		return err
+	}
+	if _, err := cli.ContainerKill(ctx, id, client.ContainerKillOptions{Signal: "SIGKILL"}); err != nil && !errdefs.IsNotFound(err) {
 		return NewError(FailureContainerKill, "kill container "+id, err)
 	}
 	return nil
@@ -588,10 +667,15 @@ func (d *DockerRuntime) InspectContainer(ctx context.Context, id string) (Contai
 	if strings.TrimSpace(id) == "" {
 		return ContainerInfo{}, NewError(FailureContainerInspect, "validate container", errors.New("container ID is required"))
 	}
-	inspect, err := d.client.ContainerInspect(ctx, id)
+	cli, err := d.runtime("inspect container")
+	if err != nil {
+		return ContainerInfo{}, err
+	}
+	inspectResult, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil {
 		return ContainerInfo{}, NewError(FailureContainerInspect, "inspect container "+id, err)
 	}
+	inspect := inspectResult.Container
 	if inspect.State == nil {
 		return ContainerInfo{}, NewError(FailureContainerInspect, "inspect container "+id, errors.New("container state is missing"))
 	}
@@ -619,11 +703,14 @@ func (d *DockerRuntime) RemoveContainer(ctx context.Context, id string, force bo
 	if strings.TrimSpace(id) == "" {
 		return NewError(FailureContainerRemove, "validate container", errors.New("container ID is required"))
 	}
-	err := d.client.ContainerRemove(ctx, id, container.RemoveOptions{
+	cli, err := d.runtime("remove container")
+	if err != nil {
+		return err
+	}
+	if _, err := cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{
 		Force:         force,
 		RemoveVolumes: false,
-	})
-	if err != nil && !errdefs.IsNotFound(err) {
+	}); err != nil && !errdefs.IsNotFound(err) {
 		return NewError(FailureContainerRemove, "remove container "+id, err)
 	}
 	return nil
