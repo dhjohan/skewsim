@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dhjohan/skewsim/internal/app"
+	"github.com/dhjohan/skewsim/internal/run"
 )
 
 func newRepo(t *testing.T) string {
@@ -63,20 +65,47 @@ func runGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
-func runGate(t *testing.T, args ...string) (int, []byte) {
+type gateOutput struct {
+	code      int
+	stdout    []byte
+	stateRoot string
+}
+
+func runGate(t *testing.T, args ...string) gateOutput {
 	t.Helper()
 
 	var stdout, stderr bytes.Buffer
+	stateRoot := t.TempDir()
+	workRoot := t.TempDir()
+	t.Cleanup(func() {
+		removeAllWithRetry(t, stateRoot)
+		removeAllWithRetry(t, workRoot)
+	})
 	application := &app.Application{
-		Stdout:  &stdout,
-		Stderr:  &stderr,
-		RepoDir: ".",
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+		RepoDir:  ".",
+		StateDir: stateRoot,
+		WorkDir:  workRoot,
 	}
 	code := application.Run(context.Background(), append([]string{"gate"}, args...))
 	if stderr.Len() != 0 {
 		t.Logf("stderr: %s", stderr.String())
 	}
-	return code, stdout.Bytes()
+	return gateOutput{code: code, stdout: stdout.Bytes(), stateRoot: stateRoot}
+}
+
+func removeAllWithRetry(t *testing.T, path string) {
+	t.Helper()
+	var err error
+	for range 10 {
+		err = os.RemoveAll(path)
+		if err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("remove %s: %v", path, err)
 }
 
 func decodeReport(t *testing.T, data []byte) map[string]any {
@@ -95,22 +124,41 @@ func TestGateSkipsWhenNoSchemaPathChanges(t *testing.T) {
 		t.Fatalf("write css: %v", err)
 	}
 
-	code, out := runGate(t,
+	result := runGate(t,
 		"--config", filepath.Join(repo, ".skewsim.yaml"),
 		"--repo", repo,
 		"--base", "HEAD",
 		"--json",
 	)
-	if code != app.ExitOK {
-		t.Fatalf("exit code = %d, want %d\n%s", code, app.ExitOK, out)
+	if result.code != app.ExitOK {
+		t.Fatalf("exit code = %d, want %d\n%s", result.code, app.ExitOK, result.stdout)
 	}
 
-	report := decodeReport(t, out)
+	report := decodeReport(t, result.stdout)
 	if report["status"] != "SKIPPED" {
 		t.Errorf("status = %v, want SKIPPED", report["status"])
 	}
 	if report["coverage"] != "tier-0-diff-gate" {
 		t.Errorf("coverage = %v", report["coverage"])
+	}
+
+	runID, ok := report["runId"].(string)
+	if !ok || runID == "" {
+		t.Fatalf("report runId = %v", report["runId"])
+	}
+	leaseData, err := os.ReadFile(filepath.Join(result.stateRoot, runID, run.LeaseFileName))
+	if err != nil {
+		t.Fatalf("read terminal lease: %v", err)
+	}
+	var lease run.Lease
+	if err := json.Unmarshal(leaseData, &lease); err != nil {
+		t.Fatalf("decode terminal lease: %v", err)
+	}
+	if lease.State != run.LeaseCompleted {
+		t.Errorf("lease state = %q, want completed", lease.State)
+	}
+	if lease.EndedAt == nil {
+		t.Error("completed lease has no endedAt")
 	}
 }
 
@@ -120,17 +168,17 @@ func TestGateRequiresRuntimeForSchemaChange(t *testing.T) {
 		t.Fatalf("write migration: %v", err)
 	}
 
-	code, out := runGate(t,
+	result := runGate(t,
 		"--config", filepath.Join(repo, ".skewsim.yaml"),
 		"--repo", repo,
 		"--base", "HEAD",
 		"--json",
 	)
-	if code != app.ExitRunRequired {
-		t.Fatalf("exit code = %d, want %d\n%s", code, app.ExitRunRequired, out)
+	if result.code != app.ExitRunRequired {
+		t.Fatalf("exit code = %d, want %d\n%s", result.code, app.ExitRunRequired, result.stdout)
 	}
 
-	report := decodeReport(t, out)
+	report := decodeReport(t, result.stdout)
 	if report["status"] != "INCONCLUSIVE" {
 		t.Errorf("status = %v, want INCONCLUSIVE", report["status"])
 	}
@@ -148,15 +196,15 @@ func TestGateForceOverridesSkip(t *testing.T) {
 		t.Fatalf("write css: %v", err)
 	}
 
-	code, out := runGate(t,
+	result := runGate(t,
 		"--config", filepath.Join(repo, ".skewsim.yaml"),
 		"--repo", repo,
 		"--base", "HEAD",
 		"--force",
 		"--json",
 	)
-	if code != app.ExitRunRequired {
-		t.Fatalf("exit code = %d, want %d\n%s", code, app.ExitRunRequired, out)
+	if result.code != app.ExitRunRequired {
+		t.Fatalf("exit code = %d, want %d\n%s", result.code, app.ExitRunRequired, result.stdout)
 	}
 }
 

@@ -374,12 +374,33 @@ func (a *Application) writeReport(ctx context.Context, activeRun *run.Run, rep *
 	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	if err := activeRun.Transition(reportCtx, run.StateReported); err != nil {
-		return fmt.Errorf("mark run reported: %w", err)
+	runState := run.StateReported
+	switch rep.Status {
+	case report.StatusCancelled:
+		runState = run.StateCancelled
+	case report.StatusError:
+		runState = run.StateFailed
+	}
+	if err := activeRun.Transition(reportCtx, runState); err != nil {
+		_ = activeRun.SetLeaseState(reportCtx, run.LeaseFailed)
+		return fmt.Errorf("mark run state %s: %w", runState, err)
 	}
 	if err := activeRun.WriteJSON("report.json", rep); err != nil {
+		_ = activeRun.SetLeaseState(reportCtx, run.LeaseFailed)
 		return fmt.Errorf("write report.json: %w", err)
 	}
+
+	leaseState := run.LeaseCompleted
+	switch rep.Status {
+	case report.StatusCancelled:
+		leaseState = run.LeaseCancelled
+	case report.StatusError:
+		leaseState = run.LeaseFailed
+	}
+	if err := activeRun.SetLeaseState(reportCtx, leaseState); err != nil {
+		return fmt.Errorf("mark run lease terminal: %w", err)
+	}
+
 	if jsonOut {
 		if err := writeJSONLine(a.Stdout, rep); err != nil {
 			return err
