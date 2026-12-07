@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/deployskew/skewsim/internal/app"
+	"github.com/dhjohan/skewsim/internal/app"
 )
 
 func main() {

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/deployskew/skewsim/internal/source"
+	"github.com/dhjohan/skewsim/internal/source"
 )
 
 // Decision values are Phase 1 outcomes only.

@@ -174,7 +174,7 @@ Important report fields:
 By default:
 
 - Durable run records use the platform cache directory under
-  `deployskew/runs/<run-id>`.
+  `skewsim/runs/<run-id>`.
 - Transient snapshots use a private temporary work directory.
 
 Both locations can be overridden programmatically through the application API.

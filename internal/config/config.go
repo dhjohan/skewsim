@@ -13,7 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/deployskew/skewsim/internal/domain"
+	"github.com/dhjohan/skewsim/internal/domain"
 )
 
 // SupportedVersion is the only accepted configuration schema version.

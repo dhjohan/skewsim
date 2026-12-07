@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://deployskew.com/schemas/report-1.json",
+  "$id": "https://github.com/dhjohan/skewsim/schemas/report-1.json",
   "title": "skewsim Phase 1 report",
   "type": "object",
   "additionalProperties": false,

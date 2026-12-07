@@ -4,8 +4,8 @@ package report
 import (
 	"time"
 
-	"github.com/deployskew/skewsim/internal/domain"
-	"github.com/deployskew/skewsim/internal/sanitize"
+	"github.com/dhjohan/skewsim/internal/domain"
+	"github.com/dhjohan/skewsim/internal/sanitize"
 )
 
 // SchemaVersion is incremented only with a documented compatibility decision.

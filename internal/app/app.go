@@ -13,13 +13,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deployskew/skewsim/internal/config"
-	"github.com/deployskew/skewsim/internal/domain"
-	"github.com/deployskew/skewsim/internal/gate"
-	"github.com/deployskew/skewsim/internal/report"
-	"github.com/deployskew/skewsim/internal/run"
-	"github.com/deployskew/skewsim/internal/sanitize"
-	"github.com/deployskew/skewsim/internal/source"
+	"github.com/dhjohan/skewsim/internal/config"
+	"github.com/dhjohan/skewsim/internal/domain"
+	"github.com/dhjohan/skewsim/internal/gate"
+	"github.com/dhjohan/skewsim/internal/report"
+	"github.com/dhjohan/skewsim/internal/run"
+	"github.com/dhjohan/skewsim/internal/sanitize"
+	"github.com/dhjohan/skewsim/internal/source"
 )
 
 // Version identifies the Phase 1 implementation. It intentionally discloses
