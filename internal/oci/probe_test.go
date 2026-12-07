@@ -14,7 +14,7 @@ func strictPolicy(t *testing.T) oci.ReadinessPolicy {
 	if runtime.GOOS != "linux" {
 		t.Skip("strict readiness policy targets Linux hosts")
 	}
-	return strictPolicy(t)
+	return oci.StrictReadinessPolicy()
 }
 
 type fakeProber struct {
