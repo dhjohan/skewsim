@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/deployskew/skewsim/internal/config"
-	"github.com/deployskew/skewsim/internal/domain"
+	"github.com/dhjohan/skewsim/internal/config"
+	"github.com/dhjohan/skewsim/internal/domain"
 )
 
 func writeConfig(t *testing.T, content string) string {

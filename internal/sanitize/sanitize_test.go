@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/deployskew/skewsim/internal/sanitize"
+	"github.com/dhjohan/skewsim/internal/sanitize"
 )
 
 func TestStringRemovesControlSequences(t *testing.T) {

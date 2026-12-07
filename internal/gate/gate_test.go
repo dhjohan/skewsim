@@ -3,8 +3,8 @@ package gate_test
 import (
 	"testing"
 
-	"github.com/deployskew/skewsim/internal/gate"
-	"github.com/deployskew/skewsim/internal/source"
+	"github.com/dhjohan/skewsim/internal/gate"
+	"github.com/dhjohan/skewsim/internal/source"
 )
 
 func changed(paths ...string) []source.ChangedFile {

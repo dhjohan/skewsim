@@ -9,9 +9,9 @@ import (
 
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 
-	"github.com/deployskew/skewsim/internal/domain"
-	"github.com/deployskew/skewsim/internal/report"
-	"github.com/deployskew/skewsim/internal/sanitize"
+	"github.com/dhjohan/skewsim/internal/domain"
+	"github.com/dhjohan/skewsim/internal/report"
+	"github.com/dhjohan/skewsim/internal/sanitize"
 )
 
 func TestReportMatchesPublishedSchema(t *testing.T) {

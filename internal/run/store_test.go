@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/deployskew/skewsim/internal/run"
+	"github.com/dhjohan/skewsim/internal/run"
 )
 
 func TestStoreCreatesIsolatedRunsAndCleansUp(t *testing.T) {

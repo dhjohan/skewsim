@@ -1,4 +1,4 @@
-module github.com/deployskew/skewsim
+module github.com/dhjohan/skewsim
 
 go 1.27
 

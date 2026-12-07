@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/deployskew/skewsim/internal/domain"
+	"github.com/dhjohan/skewsim/internal/domain"
 )
 
 func cellRequirements(cells []domain.CellRequirement) map[domain.MatrixCell]domain.CellApplicability {

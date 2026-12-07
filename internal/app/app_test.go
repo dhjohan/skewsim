@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/deployskew/skewsim/internal/app"
+	"github.com/dhjohan/skewsim/internal/app"
 )
 
 func newRepo(t *testing.T) string {

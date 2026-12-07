@@ -303,7 +303,7 @@ func resolveStateRoot(explicit string) (string, error) {
 	if err != nil || cacheDir == "" {
 		return "", fmt.Errorf("resolve state directory: %w", err)
 	}
-	return filepath.Join(cacheDir, "deployskew", "runs"), nil
+	return filepath.Join(cacheDir, "skewsim", "runs"), nil
 }
 
 func newRunID() (string, error) {
