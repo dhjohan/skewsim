@@ -3,10 +3,19 @@ package oci_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 
 	"github.com/dhjohan/skewsim/internal/oci"
 )
+
+func strictPolicy(t *testing.T) oci.ReadinessPolicy {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("strict readiness policy targets Linux hosts")
+	}
+	return strictPolicy(t)
+}
 
 type fakeProber struct {
 	info oci.RuntimeInfo
@@ -45,7 +54,7 @@ func findCheck(t *testing.T, readiness oci.Readiness, name string) oci.Check {
 }
 
 func TestStrictReadinessPassesHealthyRuntime(t *testing.T) {
-	readiness, err := oci.CheckReadiness(t.Context(), fakeProber{info: healthyInfo()}, oci.StrictReadinessPolicy())
+	readiness, err := oci.CheckReadiness(t.Context(), fakeProber{info: healthyInfo()}, strictPolicy(t))
 	if err != nil {
 		t.Fatalf("CheckReadiness: %v", err)
 	}
@@ -63,7 +72,7 @@ func TestStrictReadinessRejectsRootfulRuntime(t *testing.T) {
 	info := healthyInfo()
 	info.Rootless = false
 
-	readiness, err := oci.CheckReadiness(t.Context(), fakeProber{info: info}, oci.StrictReadinessPolicy())
+	readiness, err := oci.CheckReadiness(t.Context(), fakeProber{info: info}, strictPolicy(t))
 	if !oci.IsKind(err, oci.FailureRuntimeUnsupported) {
 		t.Fatalf("error = %v, want FailureRuntimeUnsupported", err)
 	}
@@ -134,7 +143,7 @@ func TestStrictReadinessRejectsMissingSecurityFeatures(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			info := healthyInfo()
 			test.mutate(&info)
-			readiness, err := oci.CheckReadiness(t.Context(), fakeProber{info: info}, oci.StrictReadinessPolicy())
+			readiness, err := oci.CheckReadiness(t.Context(), fakeProber{info: info}, strictPolicy(t))
 			if !oci.IsKind(err, oci.FailureRuntimeUnsupported) {
 				t.Fatalf("error = %v, want FailureRuntimeUnsupported", err)
 			}
@@ -146,7 +155,7 @@ func TestStrictReadinessRejectsMissingSecurityFeatures(t *testing.T) {
 }
 
 func TestReadinessRejectsNilProber(t *testing.T) {
-	_, err := oci.CheckReadiness(t.Context(), nil, oci.StrictReadinessPolicy())
+	_, err := oci.CheckReadiness(t.Context(), nil, strictPolicy(t))
 	if !oci.IsKind(err, oci.FailureRuntimeUnavailable) {
 		t.Fatalf("error = %v, want FailureRuntimeUnavailable", err)
 	}
@@ -155,7 +164,7 @@ func TestReadinessRejectsNilProber(t *testing.T) {
 func TestReadinessClassifiesProbeFailure(t *testing.T) {
 	_, err := oci.CheckReadiness(t.Context(), fakeProber{
 		err: errors.New("cannot connect"),
-	}, oci.StrictReadinessPolicy())
+	}, strictPolicy(t))
 	if !oci.IsKind(err, oci.FailureRuntimeUnavailable) {
 		t.Fatalf("error = %v, want FailureRuntimeUnavailable", err)
 	}
@@ -163,7 +172,7 @@ func TestReadinessClassifiesProbeFailure(t *testing.T) {
 
 func TestReadinessPreservesClassifiedProbeFailure(t *testing.T) {
 	classified := oci.NewError(oci.FailureRuntimeUnavailable, "ping", errors.New("daemon down"))
-	_, err := oci.CheckReadiness(t.Context(), fakeProber{err: classified}, oci.StrictReadinessPolicy())
+	_, err := oci.CheckReadiness(t.Context(), fakeProber{err: classified}, strictPolicy(t))
 	if !oci.IsKind(err, oci.FailureRuntimeUnavailable) {
 		t.Fatalf("error = %v, want classified failure", err)
 	}

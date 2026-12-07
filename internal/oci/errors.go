@@ -4,8 +4,10 @@
 package oci
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // FailureKind is a stable classification for reports and CI. Values align with
@@ -13,21 +15,23 @@ import (
 type FailureKind string
 
 const (
-	FailureRuntimeUnavailable  FailureKind = "OCI_RUNTIME_UNAVAILABLE"
-	FailureRuntimeUnsupported  FailureKind = "OCI_RUNTIME_UNSUPPORTED"
-	FailureImageInspect        FailureKind = "IMAGE_INSPECT_FAILED"
-	FailureImagePull           FailureKind = "IMAGE_PULL_FAILED"
-	FailureImageDigestMismatch FailureKind = "IMAGE_DIGEST_MISMATCH"
-	FailureContainerCreate     FailureKind = "CONTAINER_CREATE_FAILED"
-	FailureContainerStart      FailureKind = "CONTAINER_START_FAILED"
-	FailureContainerWait       FailureKind = "CONTAINER_WAIT_FAILED"
-	FailureContainerInspect    FailureKind = "CONTAINER_INSPECT_FAILED"
-	FailureContainerStop       FailureKind = "CONTAINER_STOP_FAILED"
-	FailureContainerRemove     FailureKind = "CONTAINER_REMOVE_FAILED"
-	FailureNetworkCreate       FailureKind = "NETWORK_CREATION_FAILED"
-	FailureNetworkRemove       FailureKind = "NETWORK_REMOVE_FAILED"
-	FailureVolumeCreate        FailureKind = "VOLUME_CREATION_FAILED"
-	FailureVolumeRemove        FailureKind = "VOLUME_REMOVE_FAILED"
+	FailureRuntimeUnavailable    FailureKind = "OCI_RUNTIME_UNAVAILABLE"
+	FailureRuntimeUnsupported    FailureKind = "OCI_RUNTIME_UNSUPPORTED"
+	FailureImageInspect          FailureKind = "IMAGE_INSPECT_FAILED"
+	FailureImagePull             FailureKind = "IMAGE_PULL_FAILED"
+	FailureImageDigestMismatch   FailureKind = "IMAGE_DIGEST_MISMATCH"
+	FailureImagePlatformMismatch FailureKind = "IMAGE_PLATFORM_MISMATCH"
+	FailureContainerCreate       FailureKind = "CONTAINER_CREATE_FAILED"
+	FailureContainerStart        FailureKind = "CONTAINER_START_FAILED"
+	FailureContainerWait         FailureKind = "CONTAINER_WAIT_FAILED"
+	FailureContainerInspect      FailureKind = "CONTAINER_INSPECT_FAILED"
+	FailureContainerStop         FailureKind = "CONTAINER_STOP_FAILED"
+	FailureContainerKill         FailureKind = "CONTAINER_KILL_FAILED"
+	FailureContainerRemove       FailureKind = "CONTAINER_REMOVE_FAILED"
+	FailureNetworkCreate         FailureKind = "NETWORK_CREATION_FAILED"
+	FailureNetworkRemove         FailureKind = "NETWORK_REMOVE_FAILED"
+	FailureVolumeCreate          FailureKind = "VOLUME_CREATION_FAILED"
+	FailureVolumeRemove          FailureKind = "VOLUME_REMOVE_FAILED"
 )
 
 // Error preserves the classification, operation, and original cause.
@@ -61,9 +65,14 @@ func (e *Error) Unwrap() error {
 }
 
 // NewError classifies an operation failure while preserving errors.Is/As.
+// Daemon-connectivity failures are normalized to FailureRuntimeUnavailable
+// regardless of the operation that encountered them.
 func NewError(kind FailureKind, operation string, err error) error {
 	if err == nil {
 		err = errors.New("operation failed")
+	}
+	if isRuntimeUnavailableError(err) {
+		kind = FailureRuntimeUnavailable
 	}
 	return &Error{Kind: kind, Operation: operation, Err: err}
 }
@@ -81,4 +90,26 @@ func KindOf(err error) (FailureKind, bool) {
 func IsKind(err error, kind FailureKind) bool {
 	actual, ok := KindOf(err)
 	return ok && actual == kind
+}
+
+func isRuntimeUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	message := strings.ToLower(err.Error())
+	for _, substring := range []string{
+		"cannot connect to the docker daemon",
+		"dial unix",
+		"connection refused",
+		"connection reset",
+	} {
+		if strings.Contains(message, substring) {
+			return true
+		}
+	}
+	return false
 }

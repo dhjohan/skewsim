@@ -52,6 +52,113 @@ func TestDockerRuntimeReadinessIntegration(t *testing.T) {
 	}
 }
 
+func TestDockerRuntimeImageDigestAndPlatformIntegration(t *testing.T) {
+	runtime := dockerRuntimeForTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+
+	info, err := runtime.EnsureImage(ctx, oci.ImageSpec{Reference: "alpine:3.20"})
+	if err != nil {
+		t.Fatalf("EnsureImage: %v", err)
+	}
+	if info.ID == "" {
+		t.Error("resolved image ID is empty")
+	}
+
+	if _, err := runtime.EnsureImage(ctx, oci.ImageSpec{
+		Reference:      "alpine:3.20",
+		ExpectedDigest: "sha256:definitely-not-the-real-digest",
+	}); !oci.IsKind(err, oci.FailureImageDigestMismatch) {
+		t.Fatalf("bad digest error = %v, want FailureImageDigestMismatch", err)
+	}
+
+	if _, err := runtime.EnsureImage(ctx, oci.ImageSpec{
+		Reference: "alpine:3.20",
+		Platform:  "windows/amd64",
+	}); !oci.IsKind(err, oci.FailureImagePlatformMismatch) {
+		t.Fatalf("bad platform error = %v, want FailureImagePlatformMismatch", err)
+	}
+}
+
+func TestDockerRuntimeContainerLifecycleIntegration(t *testing.T) {
+	runtime := dockerRuntimeForTest(t)
+	baseCtx, baseCancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer baseCancel()
+
+	image, err := runtime.EnsureImage(baseCtx, oci.ImageSpec{Reference: "alpine:3.20"})
+	if err != nil {
+		t.Fatalf("EnsureImage: %v", err)
+	}
+	network, err := runtime.CreateNetwork(baseCtx, oci.NetworkSpec{
+		Name:     fmt.Sprintf("skewsim-test-%d-network", time.Now().UnixNano()),
+		Internal: true,
+		Labels:   map[string]string{"skewsim.test": "true"},
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		if err := runtime.RemoveNetwork(cleanupCtx, network.ID); err != nil {
+			t.Errorf("cleanup network: %v", err)
+		}
+	})
+
+	container, err := runtime.CreateContainer(baseCtx, oci.ContainerSpec{
+		Name:        fmt.Sprintf("skewsim-test-%d-container", time.Now().UnixNano()),
+		Image:       image.Reference,
+		NetworkMode: network.Name,
+		Command:     []string{"sh", "-c", "printf 'skewsim-integration'; exit 7"},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer: %v", err)
+	}
+	if container.Kind != oci.ObjectContainer || container.ID == "" || container.Name == "" {
+		t.Fatalf("container resource = %+v", container)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cleanupCancel()
+		_ = runtime.StopContainer(cleanupCtx, container.ID, time.Second)
+		if err := runtime.RemoveContainer(cleanupCtx, container.ID, true); err != nil {
+			t.Errorf("cleanup container: %v", err)
+		}
+	})
+
+	if err := runtime.StartContainer(baseCtx, container.ID); err != nil {
+		t.Fatalf("StartContainer: %v", err)
+	}
+	result, err := runtime.WaitContainer(baseCtx, container.ID)
+	if err != nil {
+		t.Fatalf("WaitContainer: %v", err)
+	}
+	if result.ExitCode != 7 {
+		t.Errorf("exit code = %d, want 7", result.ExitCode)
+	}
+	if !result.OOMKnown {
+		t.Error("OOMKnown = false for completed container")
+	}
+
+	info, err := runtime.InspectContainer(baseCtx, container.ID)
+	if err != nil {
+		t.Fatalf("InspectContainer: %v", err)
+	}
+	if info.Running {
+		t.Error("container still running after wait")
+	}
+	if info.ExitCode != 7 {
+		t.Errorf("inspect exit code = %d, want 7", info.ExitCode)
+	}
+
+	if err := runtime.RemoveContainer(baseCtx, container.ID, true); err != nil {
+		t.Fatalf("RemoveContainer: %v", err)
+	}
+	if err := runtime.RemoveContainer(baseCtx, container.ID, true); err != nil {
+		t.Fatalf("idempotent RemoveContainer: %v", err)
+	}
+}
+
 func TestDockerRuntimeNetworkVolumeLifecycleIntegration(t *testing.T) {
 	runtime := dockerRuntimeForTest(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)

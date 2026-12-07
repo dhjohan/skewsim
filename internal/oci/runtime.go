@@ -2,6 +2,9 @@ package oci
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -64,7 +67,32 @@ type ImageInfo struct {
 	Digest       string
 	Architecture string
 	OS           string
+	Variant      string
 	RepoDigests  []string
+}
+
+// ParsePlatform splits an OCI-style platform string into OS, architecture, and
+// optional variant. It returns an error for empty or malformed values.
+func ParsePlatform(platform string) (os, architecture, variant string, err error) {
+	cleaned := strings.TrimSpace(platform)
+	if cleaned == "" {
+		return "", "", "", errors.New("platform must not be empty")
+	}
+	parts := strings.Split(cleaned, "/")
+	if len(parts) < 2 || len(parts) > 3 {
+		return "", "", "", fmt.Errorf("invalid platform %q; expected os/architecture[/variant]", platform)
+	}
+	os, architecture = strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	if os == "" || architecture == "" {
+		return "", "", "", fmt.Errorf("invalid platform %q; expected os/architecture[/variant]", platform)
+	}
+	if len(parts) == 3 {
+		variant = strings.TrimSpace(parts[2])
+		if variant == "" {
+			return "", "", "", fmt.Errorf("invalid platform %q; variant must not be empty", platform)
+		}
+	}
+	return os, architecture, variant, nil
 }
 
 // NetworkSpec describes a run-scoped network.
@@ -109,6 +137,7 @@ type MountSpec struct {
 type ContainerSpec struct {
 	Name           string
 	Image          string
+	Platform       string
 	Command        []string
 	Entrypoint     []string
 	Environment    []string
@@ -143,10 +172,12 @@ type ContainerInfo struct {
 	FinishedAt string
 }
 
-// ContainerResult is returned after a container exits.
+// ContainerResult is returned after a container exits. OOMKnown reports whether
+// OOMKilled is a known value rather than an unverified false.
 type ContainerResult struct {
 	ExitCode  int
 	OOMKilled bool
+	OOMKnown  bool
 	Error     string
 }
 

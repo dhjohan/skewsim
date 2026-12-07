@@ -1,6 +1,7 @@
 package oci
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -40,8 +41,8 @@ func TestImageDigestAndMatching(t *testing.T) {
 		Digest:      "sha256:manifest-digest",
 		RepoDigests: []string{"postgres@sha256:manifest-digest"},
 	}
-	if got := imageDigest(info.RepoDigests, info.ID); got != "sha256:manifest-digest" {
-		t.Errorf("imageDigest = %q", got)
+	if got := imageDigestForReference(info.RepoDigests, info.ID, "postgres"); got != "sha256:manifest-digest" {
+		t.Errorf("imageDigestForReference = %q", got)
 	}
 	for _, expected := range []string{
 		"sha256:image-id",
@@ -88,6 +89,9 @@ func TestDockerMountsMapsAndValidates(t *testing.T) {
 	if _, err := dockerMounts([]MountSpec{{Type: "nfs", Target: "/x"}}); err == nil {
 		t.Error("unsupported mount type was accepted")
 	}
+	if _, err := dockerMounts([]MountSpec{{Type: MountBind, Source: "/source", Target: "/target", BindPropagation: "rshared"}}); err == nil {
+		t.Error("unsafe bind propagation was accepted")
+	}
 }
 
 func TestNewDockerDoesNotContactDaemon(t *testing.T) {
@@ -100,6 +104,26 @@ func TestNewDockerDoesNotContactDaemon(t *testing.T) {
 	}
 	if err := runtime.Close(); err != nil {
 		t.Errorf("Close: %v", err)
+	}
+}
+
+func TestCreateContainerRejectsUnsafeDefinitions(t *testing.T) {
+	runtime, err := NewDocker(DockerOptions{Host: "unix:///definitely-not-a-real-docker.sock"})
+	if err != nil {
+		t.Fatalf("NewDocker: %v", err)
+	}
+
+	unsafe := []ContainerSpec{
+		{Name: "container", Image: "image", Privileged: true},
+		{Name: "container", Image: "image", NetworkMode: "host"},
+		{Name: "container", Image: "image", Mounts: []MountSpec{{Type: MountBind, Source: "/source", Target: "/target", BindPropagation: "rshared"}}},
+	}
+	for i, spec := range unsafe {
+		if _, err := runtime.CreateContainer(context.Background(), spec); err == nil {
+			t.Errorf("unsafe container %d accepted", i)
+		} else if IsKind(err, FailureRuntimeUnavailable) {
+			t.Errorf("unsafe container %d classified as daemon unavailable: %v", i, err)
+		}
 	}
 }
 

@@ -21,6 +21,13 @@ const LeaseSchemaVersion = 1
 // filesystem writes a meaningful part of run latency.
 const DefaultHeartbeatInterval = 5 * time.Second
 
+// Heartbeat interval bounds prevent a caller from starving the filesystem or
+// making lease staleness indistinguishable from a stopped run.
+const (
+	minimumHeartbeatInterval = 10 * time.Millisecond
+	maximumHeartbeatInterval = 5 * time.Minute
+)
+
 // ErrLeaseTerminal means a heartbeat was requested after the run reached a
 // terminal lease state.
 var ErrLeaseTerminal = errors.New("run lease is terminal")
@@ -152,13 +159,25 @@ func (r *Run) Heartbeat(ctx context.Context) error {
 }
 
 // Heartbeat runs an independent ticker until Stop is called or the supplied
-// context is cancelled. The heartbeat goroutine never owns cleanup or terminal
-// lease transitions; those remain with the main run lifecycle.
+// context is cancelled. Persistent heartbeat failures are delivered through
+// Failures so a run does not continue while its lease silently goes stale.
 type Heartbeat struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	once   sync.Once
-	err    error
+	runner   *Run
+	cancel   context.CancelFunc
+	done     chan struct{}
+	failures chan error
+	once     sync.Once
+	mu       sync.Mutex
+	err      error
+	reported bool
+}
+
+// Failures receives persistent heartbeat-write errors.
+func (h *Heartbeat) Failures() <-chan error {
+	if h == nil {
+		return nil
+	}
+	return h.failures
 }
 
 // StartHeartbeat writes an immediate heartbeat, then refreshes it at interval.
@@ -166,6 +185,17 @@ func (r *Run) StartHeartbeat(ctx context.Context, interval time.Duration) (*Hear
 	if interval <= 0 {
 		return nil, fmt.Errorf("heartbeat interval must be positive")
 	}
+	if interval < minimumHeartbeatInterval || interval > maximumHeartbeatInterval {
+		return nil, fmt.Errorf("heartbeat interval must be between %s and %s", minimumHeartbeatInterval, maximumHeartbeatInterval)
+	}
+
+	r.heartbeatMu.Lock()
+	if r.heartbeat != nil {
+		r.heartbeatMu.Unlock()
+		return nil, errors.New("heartbeat already active for this run")
+	}
+	r.heartbeatMu.Unlock()
+
 	lease, err := r.Lease(ctx)
 	if err != nil {
 		return nil, err
@@ -179,11 +209,25 @@ func (r *Run) StartHeartbeat(ctx context.Context, interval time.Duration) (*Hear
 
 	child, cancel := context.WithCancel(ctx)
 	heartbeat := &Heartbeat{
-		cancel: cancel,
-		done:   make(chan struct{}),
+		runner:   r,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		failures: make(chan error, 1),
 	}
+
+	r.heartbeatMu.Lock()
+	r.heartbeat = heartbeat
+	r.heartbeatMu.Unlock()
 	go heartbeat.run(child, r, interval)
 	return heartbeat, nil
+}
+
+// HasActiveHeartbeat reports whether a heartbeat goroutine is registered for
+// this run. It is primarily a lifecycle invariant used by tests and cleanup.
+func (r *Run) HasActiveHeartbeat() bool {
+	r.heartbeatMu.Lock()
+	defer r.heartbeatMu.Unlock()
+	return r.heartbeat != nil
 }
 
 // Stop is idempotent and waits for the heartbeat goroutine to exit.
@@ -194,7 +238,13 @@ func (h *Heartbeat) Stop() error {
 	h.once.Do(func() {
 		h.cancel()
 		<-h.done
+		if h.runner != nil {
+			h.runner.unregisterHeartbeat(h)
+		}
 	})
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return h.err
 }
 
@@ -212,11 +262,23 @@ func (h *Heartbeat) run(ctx context.Context, activeRun *Run, interval time.Durat
 				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return
 				}
-				h.err = fmt.Errorf("write run heartbeat: %w", err)
+				h.recordError(fmt.Errorf("write run heartbeat: %w", err))
 				return
 			}
 		}
 	}
+}
+
+func (h *Heartbeat) recordError(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.err = err
+	if h.reported {
+		return
+	}
+	h.reported = true
+	h.failures <- err
+	close(h.failures)
 }
 
 func validLeaseTransition(from, to LeaseState) bool {
@@ -238,7 +300,7 @@ func validLeaseTransition(from, to LeaseState) bool {
 }
 
 func (r *Run) leasePath() string {
-	return filepath.Join(r.StateDir, LeaseFileName)
+	return filepath.Join(r.stateDir, LeaseFileName)
 }
 
 func (r *Run) readLease() (Lease, error) {
@@ -255,6 +317,12 @@ func (r *Run) readLease() (Lease, error) {
 	}
 	if lease.RunID != r.ID {
 		return lease, fmt.Errorf("lease belongs to run %q, expected %q", lease.RunID, r.ID)
+	}
+	if lease.OwnerID != r.OwnerID {
+		return lease, fmt.Errorf("lease owned by %q, expected %q", lease.OwnerID, r.OwnerID)
+	}
+	if !lease.State.Valid() {
+		return lease, fmt.Errorf("invalid lease state %q", lease.State)
 	}
 	return lease, nil
 }

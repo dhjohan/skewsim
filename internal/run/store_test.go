@@ -44,10 +44,10 @@ func TestStoreCreatesIsolatedRunsAndCleansUp(t *testing.T) {
 		t.Fatal("store generated colliding run IDs")
 	}
 	for _, activeRun := range []*run.Run{runOne, runTwo} {
-		if _, err := os.Stat(filepath.Join(activeRun.StateDir, "run.json")); err != nil {
+		if _, err := os.Stat(filepath.Join(activeRun.StateDir(), "run.json")); err != nil {
 			t.Fatalf("run record missing: %v", err)
 		}
-		if _, err := os.Stat(activeRun.WorkDir); err != nil {
+		if _, err := os.Stat(activeRun.WorkDir()); err != nil {
 			t.Fatalf("work directory missing: %v", err)
 		}
 	}
@@ -79,7 +79,7 @@ func TestTransitionPersistsStatus(t *testing.T) {
 	if err := activeRun.Transition(context.Background(), run.StateReported); err != nil {
 		t.Fatalf("Transition: %v", err)
 	}
-	data, err := os.ReadFile(filepath.Join(activeRun.StateDir, "run.json"))
+	data, err := os.ReadFile(filepath.Join(activeRun.StateDir(), "run.json"))
 	if err != nil {
 		t.Fatalf("read run record: %v", err)
 	}

@@ -26,11 +26,10 @@ func TestLeaseInitializationAndHeartbeat(t *testing.T) {
 		t.Errorf("lease owner metadata incomplete: hostname=%q pid=%d", initial.Hostname, initial.PID)
 	}
 
-	heartbeat, err := activeRun.StartHeartbeat(t.Context(), 5*time.Millisecond)
+	heartbeat, err := activeRun.StartHeartbeat(t.Context(), run.DefaultHeartbeatInterval)
 	if err != nil {
 		t.Fatalf("StartHeartbeat: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond)
 	if err := heartbeat.Stop(); err != nil {
 		t.Fatalf("Stop heartbeat: %v", err)
 	}
@@ -50,14 +49,61 @@ func TestLeaseInitializationAndHeartbeat(t *testing.T) {
 	}
 }
 
+func TestHeartbeatRejectsInvalidIntervalAndDuplicateStart(t *testing.T) {
+	activeRun := newTestRun(t)
+	ctx := t.Context()
+
+	if _, err := activeRun.StartHeartbeat(ctx, 0); err == nil {
+		t.Error("zero heartbeat interval accepted")
+	}
+	heartbeat, err := activeRun.StartHeartbeat(ctx, run.DefaultHeartbeatInterval)
+	if err != nil {
+		t.Fatalf("StartHeartbeat: %v", err)
+	}
+	if _, err := activeRun.StartHeartbeat(ctx, run.DefaultHeartbeatInterval); err == nil {
+		t.Error("second heartbeat goroutine was allowed")
+	}
+	if err := heartbeat.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
 func TestHeartbeatOnCancelledContextDoesNotLeak(t *testing.T) {
 	activeRun := newTestRun(t)
-	heartbeat, err := activeRun.StartHeartbeat(t.Context(), time.Hour)
+	heartbeat, err := activeRun.StartHeartbeat(t.Context(), time.Minute)
 	if err != nil {
 		t.Fatalf("StartHeartbeat: %v", err)
 	}
 	if err := heartbeat.Stop(); err != nil {
 		t.Fatalf("Stop heartbeat: %v", err)
+	}
+	if activeRun.HasActiveHeartbeat() {
+		t.Error("heartbeat remained active after Stop")
+	}
+}
+
+func TestHeartbeatFailuresAreDelivered(t *testing.T) {
+	activeRun := newTestRun(t)
+	heartbeat, err := activeRun.StartHeartbeat(t.Context(), 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("StartHeartbeat: %v", err)
+	}
+	defer heartbeat.Stop()
+
+	if err := os.Rename(
+		filepath.Join(activeRun.StateDir(), run.LeaseFileName),
+		filepath.Join(activeRun.StateDir(), run.LeaseFileName+".disabled"),
+	); err != nil {
+		t.Fatalf("disable lease file to force failure: %v", err)
+	}
+
+	select {
+	case failure, ok := <-heartbeat.Failures():
+		if !ok || failure == nil {
+			t.Fatal("heartbeat failure channel closed without a failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat failure was not delivered")
 	}
 }
 
@@ -109,10 +155,29 @@ func TestLeaseRejectsInvalidStates(t *testing.T) {
 	}
 }
 
+func TestRunTransitionGraphRejectsBackwards(t *testing.T) {
+	activeRun := newTestRun(t)
+	ctx := t.Context()
+	for _, state := range []string{run.StateConfigValidated, run.StateSnapshotting, run.StateGating} {
+		if err := activeRun.Transition(ctx, state); err != nil {
+			t.Fatalf("Transition to %s: %v", state, err)
+		}
+	}
+	if err := activeRun.Transition(ctx, run.StateCreated); err == nil {
+		t.Error("backward transition to CREATED was accepted")
+	}
+	if err := activeRun.Transition(ctx, run.StateReported); err != nil {
+		t.Fatalf("Transition to reported: %v", err)
+	}
+	if err := activeRun.Transition(ctx, run.StateGating); err == nil {
+		t.Error("terminal reported run was reopened")
+	}
+}
+
 func TestLeaseFileAndLedgerExistAlongsideRunRecord(t *testing.T) {
 	activeRun := newTestRun(t)
 	for _, name := range []string{"run.json", run.LeaseFileName, run.ResourceLedgerFileName} {
-		path := filepath.Join(activeRun.StateDir, name)
+		path := filepath.Join(activeRun.StateDir(), name)
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("required run state file %s missing: %v", name, err)
 		}

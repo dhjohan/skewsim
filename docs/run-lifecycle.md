@@ -35,7 +35,8 @@ Each run owns a durable `resources.json` file:
   "resources": [
     {
       "kind": "container",
-      "id": "planned-or-runtime-id",
+      "key": "stable-orchestrator-key",
+      "runtimeId": "runtime-generated-id",
       "name": "human-readable-name",
       "component": "build-base",
       "state": "planned",
@@ -56,14 +57,16 @@ planned -> created -> removing -> removed
 
 Rules:
 
-- `AddResource` records intent before the next OCI creation.
-- `MarkResourceCreated` confirms the runtime accepted the object.
-- `MarkResourceRemovalStarted` records cleanup begin.
+- `AddResource` records a stable `Key` before the next OCI creation.
+- `MarkResourceCreated(kind, key, runtimeID)` links the deterministic key to the
+  runtime identity. Runtime ID changes are rejected.
+- `MarkResourceRemovalStarted` records cleanup begin by stable key.
 - `MarkResourceRemoved` is idempotent and records verified cleanup.
 - `MarkResourceCleanupFailed` preserves a bounded reason for later
   reconciliation.
-- Resource IDs must be stable, bounded, and free of control characters.
-- Duplicate kind+ID records are rejected.
+- Resource keys and runtime IDs must be stable, bounded, valid UTF-8, and free
+  of control characters.
+- Duplicate kind+key and duplicate kind+name records are rejected.
 - Ledger writes are atomic, mode `0600`, and serialized within the run.
 
 The same run ID, owner ID, creation time, component, and skewsim version must be
@@ -106,10 +109,18 @@ Rules:
 
 ## Cleanup and reaper implications
 
+`Run.Close(ctx, terminal)` is the normal shutdown path:
+
+1. Set lease state to `completing`.
+2. Reconcile all outstanding resources through the injected
+   `ResourceCleanupFunc`, in ledger order.
+3. Stop the heartbeat goroutine.
+4. Remove transient work.
+5. Persist `completed`, `failed`, or `cancelled`.
+
 Future phases must:
 
-1. Stop heartbeat only after resource cleanup or after recording partial
-   cleanup.
+1. Register resource cleanup before starting OCI work.
 2. Mark resources `removed` only after verified removal.
 3. Preserve `cleanup-failed` records for reconciliation.
 4. Remove resources in dependency order: containers, networks, volumes, images.
