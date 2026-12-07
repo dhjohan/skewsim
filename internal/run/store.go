@@ -301,12 +301,10 @@ func (r *Run) Transition(ctx context.Context, status string) error {
 		return err
 	}
 
-	event := map[string]any{
-		"timestamp": now.Format(time.RFC3339Nano),
-		"runId":     r.ID,
-		"status":    status,
-	}
-	return appendJSONLine(filepath.Join(r.stateDir, "events.jsonl"), event)
+	// run.json is the single authoritative state record. Its phases array is
+	// the durable audit history; a second events file would create a crash-
+	// recoverable dual-source consistency problem for no additional state.
+	return nil
 }
 
 // WorkPath returns a path inside the isolated run work directory. It rejects
@@ -422,23 +420,6 @@ func writeJSON(path string, value any) error {
 	}
 	data = append(data, '\n')
 	return atomicWrite(path, data, 0o600)
-}
-
-func appendJSONLine(path string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("encode event: %w", err)
-	}
-	data = append(data, '\n')
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("append event log: %w", err)
-	}
-	defer file.Close()
-	if _, err := file.Write(data); err != nil {
-		return fmt.Errorf("write event log: %w", err)
-	}
-	return nil
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {

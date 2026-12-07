@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/moby/moby/client"
 )
 
 // FailureKind is a stable classification for reports and CI. Values align with
@@ -98,6 +100,9 @@ func isRuntimeUnavailableError(err error) bool {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
+	}
+	if client.IsErrConnectionFailed(err) {
+		return true
 	}
 
 	message := strings.ToLower(err.Error())

@@ -117,6 +117,8 @@ Rules:
 3. Stop the heartbeat goroutine.
 4. Remove transient work.
 5. Persist `completed`, `failed`, or `cancelled`.
+6. Treat the `phases` array in `run.json` as the authoritative audit history;
+   no separate durable event log is maintained.
 
 Future phases must:
 

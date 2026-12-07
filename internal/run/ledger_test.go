@@ -2,6 +2,7 @@ package run_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -429,6 +430,78 @@ func TestCloseCleanupFailureOverridesCompletedLease(t *testing.T) {
 	}
 	if ledger.Resources[0].State != run.ResourceCleanupFailed {
 		t.Errorf("resource state = %q, want cleanup-failed", ledger.Resources[0].State)
+	}
+}
+
+func TestCleanupFailurePersistsUntilVerifiedRemoval(t *testing.T) {
+	activeRun := newTestRun(t)
+	ctx := t.Context()
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceVolume, Key: "volume-one"}); err != nil {
+		t.Fatalf("AddResource: %v", err)
+	}
+	if err := activeRun.MarkResourceCreated(ctx, run.ResourceVolume, "volume-one", "runtime-volume-1"); err != nil {
+		t.Fatalf("MarkResourceCreated: %v", err)
+	}
+	if err := activeRun.MarkResourceRemovalStarted(ctx, run.ResourceVolume, "volume-one"); err != nil {
+		t.Fatalf("first MarkResourceRemovalStarted: %v", err)
+	}
+	if err := activeRun.MarkResourceCleanupFailed(ctx, run.ResourceVolume, "volume-one", "removal denied"); err != nil {
+		t.Fatalf("MarkResourceCleanupFailed: %v", err)
+	}
+	if err := activeRun.MarkResourceRemovalStarted(ctx, run.ResourceVolume, "volume-one"); err != nil {
+		t.Fatalf("second MarkResourceRemovalStarted: %v", err)
+	}
+
+	ledger, err := activeRun.ResourceLedger(ctx)
+	if err != nil {
+		t.Fatalf("ResourceLedger after retry: %v", err)
+	}
+	if ledger.Resources[0].CleanupError != "removal denied" {
+		t.Errorf("CleanupError = %q, want retained failure", ledger.Resources[0].CleanupError)
+	}
+
+	if err := activeRun.MarkResourceRemoved(ctx, run.ResourceVolume, "volume-one"); err != nil {
+		t.Fatalf("MarkResourceRemoved: %v", err)
+	}
+	ledger, err = activeRun.ResourceLedger(ctx)
+	if err != nil {
+		t.Fatalf("ResourceLedger after removal: %v", err)
+	}
+	if ledger.Resources[0].CleanupError != "" {
+		t.Errorf("CleanupError = %q, want cleared after verified removal", ledger.Resources[0].CleanupError)
+	}
+}
+
+func TestRunPhaseHistoryIsAuthoritative(t *testing.T) {
+	activeRun := newTestRun(t)
+	ctx := t.Context()
+	for _, state := range []string{run.StateConfigValidated, run.StateSnapshotting, run.StateGating} {
+		if err := activeRun.Transition(ctx, state); err != nil {
+			t.Fatalf("Transition %s: %v", state, err)
+		}
+	}
+
+	data, err := os.ReadFile(filepath.Join(activeRun.StateDir(), "run.json"))
+	if err != nil {
+		t.Fatalf("read run.json: %v", err)
+	}
+	var decoded struct {
+		Status string `json:"status"`
+		Phases []struct {
+			Status string `json:"status"`
+		} `json:"phases"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("decode run.json: %v", err)
+	}
+	if decoded.Status != run.StateGating {
+		t.Errorf("status = %q, want %q", decoded.Status, run.StateGating)
+	}
+	if len(decoded.Phases) < 4 {
+		t.Fatalf("phase count = %d, want authoritative history", len(decoded.Phases))
+	}
+	if _, err := os.Stat(filepath.Join(activeRun.StateDir(), "events.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("unexpected events.jsonl state: %v", err)
 	}
 }
 

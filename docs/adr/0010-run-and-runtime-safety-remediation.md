@@ -36,10 +36,12 @@ Resource ledger entries use:
 
 1. `report.json` is written before `run.json` reaches a reported state.
 2. Report-write failure records `FAILED` and a failed lease.
-3. `run.json`, `resources.json`, `lease.json`, and `events.jsonl` use atomic
-   writes with private modes.
+3. `run.json`, `resources.json`, and `lease.json` use atomic writes with
+   private modes.
 4. Unknown run statuses and transitions are rejected.
 5. Run state and work paths reject parent traversal and absolute paths.
+6. `run.json` is the single authoritative run-state and audit record; its
+   `phases` array replaces the previous separate event log.
 
 ### Docker safety
 
@@ -56,6 +58,8 @@ Resource ledger entries use:
 9. Daemon connectivity failures are normalized to
    `OCI_RUNTIME_UNAVAILABLE` to distinguish infrastructure failures from
    image, container, network, and volume operation failures.
+10. Build containers must specify positive memory, PID, and CPU limits.
+11. A zero-value runtime fails closed instead of panicking.
 
 ## Consequences
 
