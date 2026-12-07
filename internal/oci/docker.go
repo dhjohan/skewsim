@@ -17,6 +17,7 @@ import (
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // DockerOptions configures the Docker Engine adapter.
@@ -124,9 +125,10 @@ func (d *DockerRuntime) EnsureImage(ctx context.Context, spec ImageSpec) (ImageI
 	resolved := ImageInfo{
 		Reference:    spec.Reference,
 		ID:           inspect.ID,
-		Digest:       imageDigest(inspect.RepoDigests, inspect.ID),
+		Digest:       imageDigestForReference(inspect.RepoDigests, inspect.ID, spec.Reference),
 		Architecture: inspect.Architecture,
 		OS:           inspect.Os,
+		Variant:      inspect.Variant,
 		RepoDigests:  append([]string(nil), inspect.RepoDigests...),
 	}
 	if spec.ExpectedDigest != "" && !imageMatchesDigest(resolved, spec.ExpectedDigest) {
@@ -135,6 +137,15 @@ func (d *DockerRuntime) EnsureImage(ctx context.Context, spec ImageSpec) (ImageI
 			"verify image "+spec.Reference,
 			fmt.Errorf("local image does not match expected digest %s", spec.ExpectedDigest),
 		)
+	}
+	if spec.Platform != "" {
+		if err := verifyPlatform(resolved, spec.Platform); err != nil {
+			return ImageInfo{}, NewError(
+				FailureImagePlatformMismatch,
+				"verify image platform "+spec.Reference,
+				err,
+			)
+		}
 	}
 	return resolved, nil
 }
@@ -181,16 +192,50 @@ func consumePullOutput(reader io.Reader) error {
 	}
 }
 
-func imageDigest(repoDigests []string, imageID string) string {
-	for _, reference := range repoDigests {
-		if index := strings.LastIndex(reference, "@"); index >= 0 && index+1 < len(reference) {
-			return reference[index+1:]
+func imageDigestForReference(repoDigests []string, imageID, reference string) string {
+	requested := repositoryName(reference)
+	if requested != "" {
+		for _, repoDigest := range repoDigests {
+			name, digest, ok := splitRepoDigest(repoDigest)
+			if ok && name == requested && digest != "" {
+				return digest
+			}
+		}
+	}
+	for _, repoDigest := range repoDigests {
+		if index := strings.LastIndex(repoDigest, "@"); index >= 0 && index+1 < len(repoDigest) {
+			return repoDigest[index+1:]
 		}
 	}
 	if strings.HasPrefix(imageID, "sha256:") {
 		return imageID
 	}
 	return ""
+}
+
+func repositoryName(reference string) string {
+	cleaned := strings.TrimSpace(reference)
+	if cleaned == "" {
+		return ""
+	}
+	if index := strings.LastIndex(cleaned, "@"); index >= 0 {
+		cleaned = cleaned[:index]
+	}
+	// Tag and registry distinction do not matter for repo digest comparison;
+	// strip a suffix after the final colon when a path separator follows or the
+	// value has no port-like prefix.
+	if index := strings.LastIndex(cleaned, ":"); index > 0 && !strings.Contains(cleaned[index+1:], "/") {
+		cleaned = cleaned[:index]
+	}
+	return cleaned
+}
+
+func splitRepoDigest(value string) (name, digest string, ok bool) {
+	index := strings.LastIndex(value, "@")
+	if index <= 0 || index+1 >= len(value) {
+		return "", "", false
+	}
+	return value[:index], value[index+1:], true
 }
 
 func imageMatchesDigest(info ImageInfo, expected string) bool {
@@ -207,6 +252,20 @@ func imageMatchesDigest(info ImageInfo, expected string) bool {
 		}
 	}
 	return false
+}
+
+func verifyPlatform(info ImageInfo, requested string) error {
+	wantOS, wantArch, wantVariant, err := ParsePlatform(requested)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(info.OS, wantOS) || !strings.EqualFold(info.Architecture, wantArch) {
+		return fmt.Errorf("resolved %s/%s, requested %s/%s", strings.ToLower(info.OS), strings.ToLower(info.Architecture), wantOS, wantArch)
+	}
+	if wantVariant != "" && info.Variant != "" && !strings.EqualFold(info.Variant, wantVariant) {
+		return fmt.Errorf("resolved variant %q, requested %q", info.Variant, wantVariant)
+	}
+	return nil
 }
 
 // CreateNetwork creates a run-scoped network.
@@ -283,6 +342,9 @@ func (d *DockerRuntime) RemoveVolume(ctx context.Context, name string, force boo
 // CreateContainer creates but does not start a container. AutoRemove is always
 // disabled so the orchestrator can inspect exit state and clean up explicitly.
 func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec) (Resource, error) {
+	if spec.Privileged {
+		return Resource{}, NewError(FailureContainerCreate, "validate container privileges", errors.New("privileged containers are not permitted"))
+	}
 	mounts, err := dockerMounts(spec.Mounts)
 	if err != nil {
 		return Resource{}, NewError(FailureContainerCreate, "validate mounts", err)
@@ -298,6 +360,22 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 	if networkMode == "" {
 		networkMode = "none"
 	}
+	if networkMode == "host" {
+		return Resource{}, NewError(FailureContainerCreate, "validate container network", errors.New("host network mode is not permitted"))
+	}
+
+	var containerPlatform *ocispec.Platform
+	if spec.Platform != "" {
+		platformOS, platformArch, platformVariant, platformErr := ParsePlatform(spec.Platform)
+		if platformErr != nil {
+			return Resource{}, NewError(FailureContainerCreate, "validate container platform", platformErr)
+		}
+		containerPlatform = &ocispec.Platform{
+			OS:           platformOS,
+			Architecture: platformArch,
+			Variant:      platformVariant,
+		}
+	}
 
 	var pidsLimit *int64
 	if spec.PidsLimit > 0 {
@@ -307,6 +385,9 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 	var nanoCPUs int64
 	if spec.CPUs > 0 {
 		nanoCPUs = int64(math.Round(spec.CPUs * 1_000_000_000))
+	}
+	if !hasSecurityOption(spec.SecurityOpt, "no-new-privileges") {
+		spec.SecurityOpt = append(append([]string(nil), spec.SecurityOpt...), "no-new-privileges:true")
 	}
 
 	response, err := d.client.ContainerCreate(
@@ -338,7 +419,7 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 			},
 		},
 		nil,
-		nil,
+		containerPlatform,
 		spec.Name,
 	)
 	if err != nil {
@@ -365,6 +446,9 @@ func dockerMounts(specs []MountSpec) ([]mount.Mount, error) {
 		case MountBind:
 			if strings.TrimSpace(spec.Source) == "" {
 				return nil, fmt.Errorf("mount %d: bind source is required", i)
+			}
+			if spec.BindPropagation != "" && spec.BindPropagation != "private" && spec.BindPropagation != "rprivate" {
+				return nil, fmt.Errorf("mount %d: unsupported bind propagation %q", i, spec.BindPropagation)
 			}
 			out = append(out, mount.Mount{
 				Type:     mount.TypeBind,
@@ -425,20 +509,48 @@ func (d *DockerRuntime) WaitContainer(ctx context.Context, id string) (Container
 			return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, waitErr)
 		}
 		return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, errors.New("wait stream ended without a status"))
-	case status := <-statusCh:
+	case status, ok := <-statusCh:
+		if !ok {
+			return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, errors.New("wait channel closed without a status"))
+		}
 		if status.Error != nil {
 			return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, errors.New(status.Error.Message))
 		}
-		info, err := d.InspectContainer(ctx, id)
-		if err != nil {
-			return ContainerResult{}, err
-		}
-		return ContainerResult{
-			ExitCode:  int(status.StatusCode),
-			OOMKilled: info.OOMKilled,
-			Error:     info.Error,
-		}, nil
+
+		// Inspect with a detached context so a caller that cancels immediately
+		// after wait does not lose the valid exit result.
+		inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer inspectCancel()
+		info, inspectErr := d.InspectContainer(inspectCtx, id)
+		return containerResultFromWait(status, id, info, inspectErr)
 	}
+}
+
+func containerResultFromWait(
+	status container.WaitResponse,
+	id string,
+	inspect ContainerInfo,
+	inspectErr error,
+) (ContainerResult, error) {
+	result := ContainerResult{
+		ExitCode: int(status.StatusCode),
+		OOMKnown: false,
+	}
+	if inspectErr != nil {
+		if errdefs.IsNotFound(inspectErr) {
+			// The container was removed after exiting; the exit code is
+			// authoritative but OOM state cannot be recovered.
+			return result, nil
+		}
+		return result, NewError(FailureContainerInspect, "inspect container after wait "+id, inspectErr)
+	}
+	result.OOMKilled = inspect.OOMKilled
+	result.OOMKnown = true
+	result.Error = inspect.Error
+	if inspect.Running && inspect.ExitCode != result.ExitCode {
+		result.ExitCode = inspect.ExitCode
+	}
+	return result, nil
 }
 
 // StopContainer requests graceful termination. A zero grace period requests an
@@ -466,7 +578,7 @@ func (d *DockerRuntime) KillContainer(ctx context.Context, id string) error {
 		return NewError(FailureContainerStop, "validate container", errors.New("container ID is required"))
 	}
 	if err := d.client.ContainerKill(ctx, id, "SIGKILL"); err != nil && !errdefs.IsNotFound(err) {
-		return NewError(FailureContainerStop, "kill container "+id, err)
+		return NewError(FailureContainerKill, "kill container "+id, err)
 	}
 	return nil
 }
@@ -479,6 +591,9 @@ func (d *DockerRuntime) InspectContainer(ctx context.Context, id string) (Contai
 	inspect, err := d.client.ContainerInspect(ctx, id)
 	if err != nil {
 		return ContainerInfo{}, NewError(FailureContainerInspect, "inspect container "+id, err)
+	}
+	if inspect.State == nil {
+		return ContainerInfo{}, NewError(FailureContainerInspect, "inspect container "+id, errors.New("container state is missing"))
 	}
 	info := ContainerInfo{
 		ID:    inspect.ID,
@@ -515,6 +630,16 @@ func (d *DockerRuntime) RemoveContainer(ctx context.Context, id string, force bo
 }
 
 func securityOptionHas(options []string, needle string) bool {
+	needle = strings.ToLower(needle)
+	for _, option := range options {
+		if strings.Contains(strings.ToLower(option), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSecurityOption(options []string, needle string) bool {
 	needle = strings.ToLower(needle)
 	for _, option := range options {
 		if strings.Contains(strings.ToLower(option), needle) {

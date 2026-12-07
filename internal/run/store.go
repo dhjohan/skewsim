@@ -141,8 +141,8 @@ func (s *Store) Create(ctx context.Context) (*Run, error) {
 		store:     s,
 		ID:        runID,
 		OwnerID:   ownerID,
-		StateDir:  stateDir,
-		WorkDir:   workDir,
+		stateDir:  stateDir,
+		workDir:   workDir,
 		Hostname:  hostname,
 		PID:       os.Getpid(),
 		CreatedAt: now,
@@ -182,28 +182,96 @@ func (s *Store) Create(ctx context.Context) (*Run, error) {
 	return run, nil
 }
 
-// Run is the durable record for one skewsim invocation.
-type Run struct {
-	store     *Store
-	mu        sync.Mutex
-	ledgerMu  sync.Mutex
-	leaseMu   sync.Mutex
-	ID        string
-	OwnerID   string
-	StateDir  string
-	WorkDir   string
-	Hostname  string
-	PID       int
-	CreatedAt time.Time
+// Open reconstructs an existing run from durable state. It is used by
+// reconciliation workers after an orchestrator crash; it must never create a new
+// run ID.
+func (s *Store) Open(ctx context.Context, runID string) (*Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := validateStateFileName(runID); err != nil {
+		return nil, fmt.Errorf("run ID: %w", err)
+	}
+
+	record, err := readPersisted(filepath.Join(s.stateRoot, runID, "run.json"))
+	if err != nil {
+		return nil, err
+	}
+	stateDir := filepath.Join(s.stateRoot, runID)
+	workDir := filepath.Join(s.workRoot, runID)
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return nil, fmt.Errorf("recreate run work directory: %w", err)
+	}
+
+	run := &Run{
+		store:     s,
+		ID:        runID,
+		OwnerID:   record.OwnerID,
+		stateDir:  stateDir,
+		workDir:   workDir,
+		Hostname:  record.Hostname,
+		PID:       record.PID,
+		CreatedAt: record.StartedAt,
+	}
+	if _, err := run.Lease(ctx); err != nil {
+		return nil, fmt.Errorf("run %s has no usable lease: %w", runID, err)
+	}
+	if _, err := run.ResourceLedger(ctx); err != nil {
+		return nil, fmt.Errorf("run %s has no usable resource ledger: %w", runID, err)
+	}
+	return run, nil
 }
+
+// Run is the durable record for one skewsim invocation. Mutable filesystem
+// locations are private; exported accessors provide read-only paths so callers
+// cannot redirect cleanup or persisted files outside the run directory.
+type Run struct {
+	store       *Store
+	mu          sync.Mutex
+	ledgerMu    sync.Mutex
+	leaseMu     sync.Mutex
+	heartbeatMu sync.Mutex
+	ID          string
+	OwnerID     string
+	Hostname    string
+	PID         int
+	CreatedAt   time.Time
+	stateDir    string
+	workDir     string
+	heartbeat   *Heartbeat
+	cleanupHook ResourceCleanupFunc
+}
+
+// ResourceCleanupFunc removes one outstanding OCI resource. It is supplied by
+// the trusted runtime orchestrator; this package deliberately does not import a
+// container runtime.
+type ResourceCleanupFunc func(ctx context.Context, resource Resource) error
 
 func (r *Run) String() string { return r.ID }
 
-// WriteJSON atomically writes a JSON document inside the run state directory.
-func (r *Run) WriteJSON(name string, value any) error {
+// StateDir returns the private run-state directory.
+func (r *Run) StateDir() string { return r.stateDir }
+
+// WorkDir returns the private run work directory.
+func (r *Run) WorkDir() string { return r.workDir }
+
+// SetResourceCleanup registers a callback used by Close to reconcile the
+// durable resource ledger. It should remove containers, networks, volumes, and
+// images through the trusted runtime adapter.
+func (r *Run) SetResourceCleanup(cleanup ResourceCleanupFunc) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return writeJSON(filepath.Join(r.StateDir, name), value)
+	r.cleanupHook = cleanup
+}
+
+// WriteJSON atomically writes a JSON document inside the run state directory.
+func (r *Run) WriteJSON(name string, value any) error {
+	if err := validateStateFileName(name); err != nil {
+		return fmt.Errorf("run state file name: %w", err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return writeJSON(filepath.Join(r.stateDir, name), value)
 }
 
 // Transition updates persisted status and appends a phase completion event.
@@ -218,15 +286,18 @@ func (r *Run) Transition(ctx context.Context, status string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	record, err := readPersisted(filepath.Join(r.StateDir, "run.json"))
+	record, err := readPersisted(filepath.Join(r.stateDir, "run.json"))
 	if err != nil {
 		return err
+	}
+	if !validStateTransition(record.Status, status) {
+		return fmt.Errorf("invalid run status transition %s -> %s", record.Status, status)
 	}
 	now := time.Now().UTC()
 	record.Status = status
 	record.Phases = append(record.Phases, phaseRecord{Status: status, At: now})
 
-	if err := writeJSON(filepath.Join(r.StateDir, "run.json"), record); err != nil {
+	if err := writeJSON(filepath.Join(r.stateDir, "run.json"), record); err != nil {
 		return err
 	}
 
@@ -235,24 +306,54 @@ func (r *Run) Transition(ctx context.Context, status string) error {
 		"runId":     r.ID,
 		"status":    status,
 	}
-	return appendJSONLine(filepath.Join(r.StateDir, "events.jsonl"), event)
+	return appendJSONLine(filepath.Join(r.stateDir, "events.jsonl"), event)
 }
 
-// Path returns a path inside the isolated run work directory.
+// WorkPath returns a path inside the isolated run work directory. It rejects
+// absolute paths, parent traversal, and invalid path elements.
+func (r *Run) WorkPath(parts ...string) (string, error) {
+	if r.workDir == "" {
+		return "", errors.New("run work directory is empty")
+	}
+	for i, part := range parts {
+		if err := validateStateFileName(part); err != nil {
+			return "", fmt.Errorf("work path element %d: %w", i, err)
+		}
+	}
+	candidate := filepath.Join(parts...)
+	if candidate == "" {
+		candidate = "."
+	}
+	resolved, err := filepath.Rel(r.workDir, filepath.Join(r.workDir, candidate))
+	if err != nil {
+		return "", fmt.Errorf("resolve work path: %w", err)
+	}
+	if resolved == ".." || strings.HasPrefix(resolved, ".."+string(filepath.Separator)) {
+		return "", errors.New("path escapes run work directory")
+	}
+	return filepath.Join(append([]string{r.workDir}, candidate)...), nil
+}
+
+// Path returns a path inside the isolated run work directory. Invalid input
+// yields an empty string; use WorkPath when the caller can handle the error.
 func (r *Run) Path(parts ...string) string {
-	all := append([]string{r.WorkDir}, parts...)
-	return filepath.Join(all...)
+	path, err := r.WorkPath(parts...)
+	if err != nil {
+		return ""
+	}
+	return path
 }
 
 // Cleanup removes transient work files. It is idempotent and safe to call on
-// success, failure, cancellation, or panic recovery.
+// success, failure, cancellation, or panic recovery. Close should be preferred
+// by orchestrators because it also stops heartbeat and reconciles resources.
 func (r *Run) Cleanup() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.WorkDir == "" {
+	if r.workDir == "" {
 		return nil
 	}
-	if err := os.RemoveAll(r.WorkDir); err != nil {
+	if err := os.RemoveAll(r.workDir); err != nil {
 		return fmt.Errorf("remove run work directory: %w", err)
 	}
 	return nil
@@ -302,8 +403,14 @@ func readPersisted(path string) (persisted, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return record, fmt.Errorf("decode run record: %w", err)
 	}
+	if record.SchemaVersion != 2 {
+		return record, fmt.Errorf("unsupported run record schema %d", record.SchemaVersion)
+	}
 	if record.RunID == "" {
 		return record, errors.New("run record has no run ID")
+	}
+	if !ValidState(record.Status) {
+		return record, fmt.Errorf("invalid run status %q", record.Status)
 	}
 	return record, nil
 }
@@ -368,11 +475,13 @@ func resolveStateRoot(explicit string) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
 		return strings.TrimSpace(explicit), nil
 	}
-	cacheDir, err := os.UserCacheDir()
-	if err != nil || cacheDir == "" {
+	stateDir, err := os.UserConfigDir()
+	if err != nil || stateDir == "" {
 		return "", fmt.Errorf("resolve state directory: %w", err)
 	}
-	return filepath.Join(cacheDir, "skewsim", "runs"), nil
+	// Prefer configuration/state over cache; leases and ledgers must survive an
+	// OS cache purge so orphan reconciliation remains possible.
+	return filepath.Join(stateDir, "skewsim", "state", "runs"), nil
 }
 
 func newRunID() (string, error) {
@@ -389,4 +498,75 @@ func newOwnerID() (string, error) {
 		return "", fmt.Errorf("generate owner ID: %w", err)
 	}
 	return "owner_" + hex.EncodeToString(buf), nil
+}
+
+func validStateTransition(from, to string) bool {
+	if from == to {
+		return true
+	}
+	if !ValidState(from) || !ValidState(to) {
+		return false
+	}
+
+	switch from {
+	case StateCreated, StateConfigValidated, StateSnapshotting, StateSnapshotReady,
+		StateGating, StateSandboxPreparing, StateSandboxReady,
+		StateBuildingBase, StateBuildingTarget:
+		if to == StateFailed || to == StateCancelled || to == StateReported {
+			return true
+		}
+		return allowedForwardState(from, to)
+	case StateSandboxInfraReady:
+		return to == StateReported || to == StateFailed || to == StateCancelled
+	case StateReported, StateFailed, StateCancelled:
+		return false
+	default:
+		return false
+	}
+}
+
+func allowedForwardState(from, to string) bool {
+	switch from {
+	case StateCreated:
+		return to == StateConfigValidated || to == StateSnapshotting
+	case StateConfigValidated:
+		return to == StateSnapshotting || to == StateGating
+	case StateSnapshotting:
+		return to == StateSnapshotReady || to == StateGating
+	case StateSnapshotReady:
+		return to == StateGating || to == StateSandboxPreparing
+	case StateGating:
+		return to == StateSandboxPreparing || to == StateReported
+	case StateSandboxPreparing:
+		return to == StateSandboxReady
+	case StateSandboxReady:
+		return to == StateBuildingBase || to == StateBuildingTarget
+	case StateBuildingBase:
+		return to == StateBuildingTarget || to == StateSandboxInfraReady
+	case StateBuildingTarget:
+		return to == StateSandboxInfraReady
+	default:
+		return false
+	}
+}
+
+func validateStateFileName(name string) error {
+	if name == "" {
+		return errors.New("must not be empty")
+	}
+	if name == "." || name == ".." {
+		return errors.New("must be a regular file name")
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return errors.New("must not contain path separators")
+	}
+	if strings.ContainsRune(name, 0) {
+		return errors.New("must not contain NUL bytes")
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("must not contain control characters")
+		}
+	}
+	return nil
 }

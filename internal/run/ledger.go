@@ -80,12 +80,14 @@ const (
 
 // Resource is one OCI object owned by a run.
 //
-// ID may be the runtime-generated ID or a deterministic planned name chosen
-// before creation. It must be stable for the resource's entire lifecycle so
-// reconciliation can find the object after a crash.
+// Key is the stable orchestrator-selected identity and is never reassigned.
+// RuntimeID is optional until the container runtime returns one; it is advisory
+// and must not be used for ledger transitions because a crash between create and
+// mark would leave the planned key unlinked from the runtime object.
 type Resource struct {
 	Kind         ResourceKind  `json:"kind"`
-	ID           string        `json:"id"`
+	Key          string        `json:"key"`
+	RuntimeID    string        `json:"runtimeId,omitempty"`
 	Name         string        `json:"name,omitempty"`
 	Component    string        `json:"component,omitempty"`
 	State        ResourceState `json:"state"`
@@ -167,8 +169,11 @@ func (r *Run) AddResource(ctx context.Context, resource Resource) error {
 		return err
 	}
 	for _, existing := range ledger.Resources {
-		if existing.Kind == resource.Kind && existing.ID == resource.ID {
-			return fmt.Errorf("%w: %s %s", ErrResourceAlreadyExists, resource.Kind, resource.ID)
+		if existing.Kind == resource.Kind && existing.Key == resource.Key {
+			return fmt.Errorf("%w: %s %s", ErrResourceAlreadyExists, resource.Kind, resource.Key)
+		}
+		if existing.Name != "" && resource.Name != "" && existing.Name == resource.Name && existing.Kind == resource.Kind {
+			return fmt.Errorf("%w: %s %s", ErrResourceAlreadyExists, resource.Kind, resource.Name)
 		}
 	}
 
@@ -178,6 +183,7 @@ func (r *Run) AddResource(ctx context.Context, resource Resource) error {
 	resource.UpdatedAt = now
 	resource.RemovedAt = nil
 	resource.CleanupError = ""
+	resource.RuntimeID = sanitize.String(resource.RuntimeID, 256)
 	resource.Name = sanitize.String(resource.Name, 256)
 	resource.Component = sanitize.String(resource.Component, 128)
 	ledger.Resources = append(ledger.Resources, resource)
@@ -185,42 +191,49 @@ func (r *Run) AddResource(ctx context.Context, resource Resource) error {
 	return r.writeLedger(&ledger)
 }
 
-// MarkResourceCreated records successful runtime creation.
-func (r *Run) MarkResourceCreated(ctx context.Context, kind ResourceKind, id string) error {
-	return r.updateResource(ctx, kind, id, func(resource *Resource, now time.Time) error {
+// MarkResourceCreated records successful runtime creation and links the optional
+// runtime identity to the stable ledger key.
+func (r *Run) MarkResourceCreated(ctx context.Context, kind ResourceKind, key, runtimeID string) error {
+	return r.updateResource(ctx, kind, key, func(resource *Resource, now time.Time) error {
 		switch resource.State {
 		case ResourcePlanned:
 			resource.State = ResourceCreated
 		case ResourceCreated:
 			// Idempotent retry.
 		default:
-			return fmt.Errorf("%w: %s %s cannot become created from %s", ErrInvalidResourceTransition, kind, id, resource.State)
+			return fmt.Errorf("%w: %s %s cannot become created from %s", ErrInvalidResourceTransition, kind, key, resource.State)
+		}
+
+		if runtimeID != "" {
+			if resource.RuntimeID != "" && resource.RuntimeID != runtimeID {
+				return fmt.Errorf("%w: %s %s runtime ID changed from %s to %s", ErrInvalidResourceTransition, kind, key, resource.RuntimeID, runtimeID)
+			}
+			resource.RuntimeID = sanitize.String(runtimeID, 256)
 		}
 		resource.UpdatedAt = now
 		return nil
 	})
 }
 
-// MarkResourceRemovalStarted records that cleanup has begun.
-func (r *Run) MarkResourceRemovalStarted(ctx context.Context, kind ResourceKind, id string) error {
-	return r.updateResource(ctx, kind, id, func(resource *Resource, now time.Time) error {
+// MarkResourceRemovalStarted records that cleanup has begun by stable key.
+func (r *Run) MarkResourceRemovalStarted(ctx context.Context, kind ResourceKind, key string) error {
+	return r.updateResource(ctx, kind, key, func(resource *Resource, now time.Time) error {
 		switch resource.State {
 		case ResourceRemoved:
 			return nil
 		case ResourcePlanned, ResourceCreated, ResourceCleanupFailed, ResourceRemoving:
 			resource.State = ResourceRemoving
 			resource.UpdatedAt = now
-			resource.CleanupError = ""
 			return nil
 		default:
-			return fmt.Errorf("%w: %s %s cannot start removal from %s", ErrInvalidResourceTransition, kind, id, resource.State)
+			return fmt.Errorf("%w: %s %s cannot start removal from %s", ErrInvalidResourceTransition, kind, key, resource.State)
 		}
 	})
 }
 
 // MarkResourceRemoved records verified cleanup. It is idempotent.
-func (r *Run) MarkResourceRemoved(ctx context.Context, kind ResourceKind, id string) error {
-	return r.updateResource(ctx, kind, id, func(resource *Resource, now time.Time) error {
+func (r *Run) MarkResourceRemoved(ctx context.Context, kind ResourceKind, key string) error {
+	return r.updateResource(ctx, kind, key, func(resource *Resource, now time.Time) error {
 		if resource.State == ResourceRemoved {
 			return nil
 		}
@@ -234,10 +247,10 @@ func (r *Run) MarkResourceRemoved(ctx context.Context, kind ResourceKind, id str
 
 // MarkResourceCleanupFailed preserves a bounded failure reason for later
 // reconciliation. It is not treated as successful cleanup.
-func (r *Run) MarkResourceCleanupFailed(ctx context.Context, kind ResourceKind, id, cleanupErr string) error {
-	return r.updateResource(ctx, kind, id, func(resource *Resource, now time.Time) error {
+func (r *Run) MarkResourceCleanupFailed(ctx context.Context, kind ResourceKind, key, cleanupErr string) error {
+	return r.updateResource(ctx, kind, key, func(resource *Resource, now time.Time) error {
 		if resource.State == ResourceRemoved {
-			return fmt.Errorf("%w: %s %s already removed", ErrInvalidResourceTransition, kind, id)
+			return fmt.Errorf("%w: %s %s already removed", ErrInvalidResourceTransition, kind, key)
 		}
 		resource.State = ResourceCleanupFailed
 		resource.UpdatedAt = now
@@ -265,7 +278,7 @@ func (r *Run) OutstandingResources(ctx context.Context) ([]Resource, error) {
 func (r *Run) updateResource(
 	ctx context.Context,
 	kind ResourceKind,
-	id string,
+	key string,
 	update func(*Resource, time.Time) error,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -274,8 +287,8 @@ func (r *Run) updateResource(
 	if !kind.valid() {
 		return fmt.Errorf("invalid resource kind %q", kind)
 	}
-	if err := validateIdentifier(id); err != nil {
-		return fmt.Errorf("resource ID: %w", err)
+	if err := validateIdentifier(key); err != nil {
+		return fmt.Errorf("resource key: %w", err)
 	}
 
 	r.ledgerMu.Lock()
@@ -287,13 +300,13 @@ func (r *Run) updateResource(
 	}
 	index := -1
 	for i := range ledger.Resources {
-		if ledger.Resources[i].Kind == kind && ledger.Resources[i].ID == id {
+		if ledger.Resources[i].Kind == kind && ledger.Resources[i].Key == key {
 			index = i
 			break
 		}
 	}
 	if index < 0 {
-		return fmt.Errorf("%w: %s %s", ErrResourceNotFound, kind, id)
+		return fmt.Errorf("%w: %s %s", ErrResourceNotFound, kind, key)
 	}
 
 	now := time.Now().UTC()
@@ -305,7 +318,7 @@ func (r *Run) updateResource(
 }
 
 func (r *Run) ledgerPath() string {
-	return filepath.Join(r.StateDir, ResourceLedgerFileName)
+	return filepath.Join(r.stateDir, ResourceLedgerFileName)
 }
 
 func (r *Run) readLedger() (ResourceLedger, error) {
@@ -356,8 +369,21 @@ func validateResourceInput(resource Resource) error {
 	if !resource.Kind.valid() {
 		return fmt.Errorf("invalid resource kind %q", resource.Kind)
 	}
-	if err := validateIdentifier(resource.ID); err != nil {
-		return fmt.Errorf("resource ID: %w", err)
+	if err := validateIdentifier(resource.Key); err != nil {
+		return fmt.Errorf("resource key: %w", err)
+	}
+	if resource.RuntimeID != "" {
+		if err := validateIdentifier(resource.RuntimeID); err != nil {
+			return fmt.Errorf("resource runtime ID: %w", err)
+		}
+		if !utf8.ValidString(resource.Key) {
+			return errors.New("resource key must be valid UTF-8")
+		}
+		if !utf8.ValidString(resource.RuntimeID) {
+			return errors.New("resource runtime ID must be valid UTF-8")
+		}
+	} else if !utf8.ValidString(resource.Key) {
+		return errors.New("resource key must be valid UTF-8")
 	}
 	return nil
 }

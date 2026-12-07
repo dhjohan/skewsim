@@ -176,8 +176,8 @@ The durable run-state, resource-ledger, and lease contract is documented in
 
 By default:
 
-- Durable run records use the platform cache directory under
-  `skewsim/runs/<run-id>`.
+- Durable run records use the platform state/config directory under
+  `skewsim/state/runs/<run-id>`.
 - Transient snapshots use a private temporary work directory.
 
 Both locations can be overridden programmatically through the application API.

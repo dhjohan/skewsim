@@ -211,7 +211,13 @@ func (a *Application) gate(ctx context.Context, args []string) int {
 		fmt.Fprintf(a.Stderr, "create run: %v\n", sanitize.DefaultString(err.Error()))
 		return ExitError
 	}
-	defer activeRun.Cleanup()
+	defer func() {
+		if recoverErr := recover(); recoverErr != nil {
+			_ = activeRun.Close(context.WithoutCancel(ctx), run.LeaseFailed)
+			panic(recoverErr)
+		}
+		_ = activeRun.Cleanup()
+	}()
 
 	nextReport := report.New(activeRun.ID, report.CoverageTier0Only)
 	nextReport.AddMatrixContract(domain.RequiredCells(cfg.RolloutPolicy()))
@@ -230,11 +236,16 @@ func (a *Application) gate(ctx context.Context, args []string) int {
 		return a.finishEarly(ctx, activeRun, nextReport, jsonOut, ExitCancelled, report.StatusCancelled, report.FindingCancelled, "Run was cancelled before source capture.", errorText(err))
 	}
 
+	sourceWorkDir, err := activeRun.WorkPath("source")
+	if err != nil {
+		return a.finishEarly(ctx, activeRun, nextReport, jsonOut, ExitError, report.StatusError, report.FindingInfrastructure, "Could not resolve an isolated source work directory.", errorText(err))
+	}
+
 	snapshot, err := source.Capture(ctx, source.Options{
 		RepoDir:        repo,
 		BaseSelector:   cfg.Base,
 		TargetSelector: cfg.Target,
-		WorkDir:        activeRun.Path("source"),
+		WorkDir:        sourceWorkDir,
 	})
 	if err != nil {
 		var unsupported *source.UnsupportedError
@@ -381,13 +392,16 @@ func (a *Application) writeReport(ctx context.Context, activeRun *run.Run, rep *
 	case report.StatusError:
 		runState = run.StateFailed
 	}
-	if err := activeRun.Transition(reportCtx, runState); err != nil {
-		_ = activeRun.SetLeaseState(reportCtx, run.LeaseFailed)
-		return fmt.Errorf("mark run state %s: %w", runState, err)
-	}
+
 	if err := activeRun.WriteJSON("report.json", rep); err != nil {
-		_ = activeRun.SetLeaseState(reportCtx, run.LeaseFailed)
+		_ = activeRun.Transition(reportCtx, run.StateFailed)
+		_ = activeRun.Close(reportCtx, run.LeaseFailed)
 		return fmt.Errorf("write report.json: %w", err)
+	}
+
+	if err := activeRun.Transition(reportCtx, runState); err != nil {
+		_ = activeRun.Close(reportCtx, run.LeaseFailed)
+		return fmt.Errorf("mark run state %s: %w", runState, err)
 	}
 
 	leaseState := run.LeaseCompleted
@@ -397,8 +411,8 @@ func (a *Application) writeReport(ctx context.Context, activeRun *run.Run, rep *
 	case report.StatusError:
 		leaseState = run.LeaseFailed
 	}
-	if err := activeRun.SetLeaseState(reportCtx, leaseState); err != nil {
-		return fmt.Errorf("mark run lease terminal: %w", err)
+	if err := activeRun.Close(reportCtx, leaseState); err != nil {
+		return fmt.Errorf("close run lifecycle: %w", err)
 	}
 
 	if jsonOut {

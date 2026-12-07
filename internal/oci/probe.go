@@ -3,6 +3,7 @@ package oci
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -31,6 +32,7 @@ type Check struct {
 // ReadinessPolicy defines required versus advisory runtime capabilities.
 type ReadinessPolicy struct {
 	RequireLinux       bool
+	RequireHostLinux   bool
 	RequireRootless    bool
 	RequireSeccomp     bool
 	RequirePidsLimit   bool
@@ -42,6 +44,7 @@ type ReadinessPolicy struct {
 func StrictReadinessPolicy() ReadinessPolicy {
 	return ReadinessPolicy{
 		RequireLinux:       true,
+		RequireHostLinux:   true,
 		RequireRootless:    true,
 		RequireSeccomp:     true,
 		RequirePidsLimit:   true,
@@ -93,7 +96,15 @@ func CheckReadiness(ctx context.Context, prober Prober, policy ReadinessPolicy) 
 	case policy.RequireLinux:
 		readiness.add(Check{Name: "linux", Status: CheckFail, Detail: "Linux container platform is required"})
 	default:
-		readiness.add(Check{Name: "linux", Status: CheckWarning, Detail: fmt.Sprintf("non-Linux platform %q detected", info.OSType)})
+		readiness.add(Check{Name: "linux", Status: CheckWarning, Detail: fmt.Sprintf("non-Linux container platform %q detected", info.OSType)})
+	}
+
+	switch {
+	case !policy.RequireHostLinux:
+	case runtime.GOOS == "linux":
+		readiness.add(Check{Name: "host_linux", Status: CheckPass, Detail: "Linux host detected"})
+	default:
+		readiness.add(Check{Name: "host_linux", Status: CheckFail, Detail: fmt.Sprintf("Linux host is required; detected %s", runtime.GOOS)})
 	}
 
 	if atLeast, versionErr := apiVersionAtLeast(info.APIVersion, policy.MinAPIVersion); versionErr != nil {

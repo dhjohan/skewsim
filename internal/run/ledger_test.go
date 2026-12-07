@@ -1,6 +1,7 @@
 package run_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -51,7 +52,7 @@ func TestResourceLedgerLifecycle(t *testing.T) {
 
 	resource := run.Resource{
 		Kind:      run.ResourceContainer,
-		ID:        "container-abc",
+		Key:       "container-abc",
 		Name:      "skewsim-build",
 		Component: "build-base",
 	}
@@ -81,11 +82,14 @@ func TestResourceLedgerLifecycle(t *testing.T) {
 		t.Fatalf("outstanding = %d, want 1", len(outstanding))
 	}
 
-	if err := activeRun.MarkResourceCreated(ctx, run.ResourceContainer, "container-abc"); err != nil {
+	if err := activeRun.MarkResourceCreated(ctx, run.ResourceContainer, "container-abc", "runtime-container-1"); err != nil {
 		t.Fatalf("MarkResourceCreated: %v", err)
 	}
-	if err := activeRun.MarkResourceCreated(ctx, run.ResourceContainer, "container-abc"); err != nil {
+	if err := activeRun.MarkResourceCreated(ctx, run.ResourceContainer, "container-abc", "runtime-container-1"); err != nil {
 		t.Fatalf("idempotent MarkResourceCreated: %v", err)
+	}
+	if err := activeRun.MarkResourceCreated(ctx, run.ResourceContainer, "container-abc", "runtime-container-2"); err == nil {
+		t.Error("runtime ID mutation was accepted")
 	}
 	if err := activeRun.MarkResourceRemovalStarted(ctx, run.ResourceContainer, "container-abc"); err != nil {
 		t.Fatalf("MarkResourceRemovalStarted: %v", err)
@@ -101,6 +105,9 @@ func TestResourceLedgerLifecycle(t *testing.T) {
 	resourceState := ledger.Resources[0]
 	if resourceState.State != run.ResourceCleanupFailed {
 		t.Errorf("state = %q, want cleanup-failed", resourceState.State)
+	}
+	if resourceState.RuntimeID != "runtime-container-1" {
+		t.Errorf("runtime ID = %q, want runtime-container-1", resourceState.RuntimeID)
 	}
 	if strings.ContainsRune(resourceState.CleanupError, 0x1b) {
 		t.Errorf("cleanup error retained ANSI escape: %q", resourceState.CleanupError)
@@ -124,7 +131,7 @@ func TestResourceLedgerLifecycle(t *testing.T) {
 		t.Errorf("outstanding = %+v, want none", outstanding)
 	}
 
-	data, err := os.ReadFile(filepath.Join(activeRun.StateDir, run.ResourceLedgerFileName))
+	data, err := os.ReadFile(filepath.Join(activeRun.StateDir(), run.ResourceLedgerFileName))
 	if err != nil {
 		t.Fatalf("read ledger file: %v", err)
 	}
@@ -137,16 +144,16 @@ func TestResourceLedgerRecordsIntentBeforeCreation(t *testing.T) {
 	activeRun := newTestRun(t)
 	ctx := t.Context()
 
+	// The planned key exists before Docker returns any runtime identity.
 	if err := activeRun.AddResource(ctx, run.Resource{
 		Kind:      run.ResourceNetwork,
-		ID:        "network-1",
+		Key:       "network-key-1",
+		Name:      "network-name-1",
 		Component: "sandbox-network",
 	}); err != nil {
 		t.Fatalf("AddResource: %v", err)
 	}
 
-	// The intent record exists before MarkResourceCreated is called. This is
-	// what lets reconciliation find a resource if the create call is interrupted.
 	ledger, err := activeRun.ResourceLedger(ctx)
 	if err != nil {
 		t.Fatalf("ResourceLedger: %v", err)
@@ -154,27 +161,33 @@ func TestResourceLedgerRecordsIntentBeforeCreation(t *testing.T) {
 	if len(ledger.Resources) != 1 || ledger.Resources[0].State != run.ResourcePlanned {
 		t.Fatalf("ledger = %+v, want one planned resource", ledger)
 	}
+	if ledger.Resources[0].Key != "network-key-1" {
+		t.Errorf("ledger key = %q", ledger.Resources[0].Key)
+	}
 }
 
 func TestResourceLedgerRejectsDuplicatesAndInvalidInput(t *testing.T) {
 	activeRun := newTestRun(t)
 	ctx := t.Context()
 
-	resource := run.Resource{Kind: run.ResourceVolume, ID: "volume-1"}
+	resource := run.Resource{Kind: run.ResourceVolume, Key: "volume-key-1", Name: "volume-name-1"}
 	if err := activeRun.AddResource(ctx, resource); err != nil {
 		t.Fatalf("AddResource: %v", err)
 	}
 	if err := activeRun.AddResource(ctx, resource); !errors.Is(err, run.ErrResourceAlreadyExists) {
 		t.Fatalf("duplicate error = %v, want ErrResourceAlreadyExists", err)
 	}
-	if err := activeRun.AddResource(ctx, run.Resource{Kind: "pod", ID: "x"}); err == nil {
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceVolume, Key: "volume-key-2", Name: "volume-name-1"}); !errors.Is(err, run.ErrResourceAlreadyExists) {
+		t.Fatalf("duplicate name error = %v, want ErrResourceAlreadyExists", err)
+	}
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: "pod", Key: "x"}); err == nil {
 		t.Error("invalid resource kind was accepted")
 	}
-	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceContainer, ID: ""}); err == nil {
-		t.Error("empty resource ID was accepted")
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceContainer, Key: ""}); err == nil {
+		t.Error("empty resource key was accepted")
 	}
-	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceContainer, ID: "bad\x00id"}); err == nil {
-		t.Error("control character resource ID was accepted")
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceContainer, Key: "bad\x00id"}); err == nil {
+		t.Error("control character resource key was accepted")
 	}
 }
 
@@ -191,7 +204,7 @@ func TestResourceLedgerConcurrentAddsAreSerialized(t *testing.T) {
 			defer wait.Done()
 			errs <- activeRun.AddResource(ctx, run.Resource{
 				Kind:      run.ResourceContainer,
-				ID:        fmt.Sprintf("container-%02d", i),
+				Key:       fmt.Sprintf("container-%02d", i),
 				Component: "concurrent-test",
 			})
 		}(i)
@@ -238,7 +251,7 @@ func TestLedgerWritesUsePrivateFileMode(t *testing.T) {
 		t.Skip("Windows does not expose POSIX file modes")
 	}
 	activeRun := newTestRun(t)
-	info, err := os.Stat(filepath.Join(activeRun.StateDir, run.ResourceLedgerFileName))
+	info, err := os.Stat(filepath.Join(activeRun.StateDir(), run.ResourceLedgerFileName))
 	if err != nil {
 		t.Fatalf("stat ledger: %v", err)
 	}
@@ -252,7 +265,201 @@ func TestNewTestRunCleanupDoesNotLeaveWorkDirs(t *testing.T) {
 	if err := activeRun.Cleanup(); err != nil {
 		t.Fatalf("Cleanup: %v", err)
 	}
-	if _, err := os.Stat(activeRun.WorkDir); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(activeRun.WorkDir()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("work dir still exists after cleanup: %v", err)
+	}
+}
+
+func TestRunWriteJSONRejectsPathEscape(t *testing.T) {
+	activeRun := newTestRun(t)
+	for _, name := range []string{"../escaped.json", "/tmp/escaped.json", `dir\file.json`, "..", "."} {
+		if err := activeRun.WriteJSON(name, map[string]string{"bad": "true"}); err == nil {
+			t.Errorf("WriteJSON accepted unsafe name %q", name)
+		}
+	}
+	if err := activeRun.WriteJSON("allowed.json", map[string]string{"ok": "true"}); err != nil {
+		t.Fatalf("WriteJSON safe name: %v", err)
+	}
+}
+
+func TestRunWorkPathRejectsTraversal(t *testing.T) {
+	activeRun := newTestRun(t)
+	for _, parts := range [][]string{
+		{".."},
+		{"../outside"},
+		{"safe", "..", "outside"},
+	} {
+		if path := activeRun.Path(parts...); path != "" {
+			t.Errorf("Path(%q) = %q, want empty", parts, path)
+		}
+	}
+
+	workPath, err := activeRun.WorkPath("source", "nested")
+	if err != nil {
+		t.Fatalf("WorkPath: %v", err)
+	}
+	if !strings.HasPrefix(workPath, activeRun.WorkDir()) {
+		t.Errorf("work path %q escapes %q", workPath, activeRun.WorkDir())
+	}
+}
+
+func TestCloseReconcilesOutstandingResources(t *testing.T) {
+	activeRun := newTestRun(t)
+	ctx := t.Context()
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceContainer, Key: "container-one"}); err != nil {
+		t.Fatalf("AddResource one: %v", err)
+	}
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceNetwork, Key: "network-one"}); err != nil {
+		t.Fatalf("AddResource two: %v", err)
+	}
+
+	var removed []string
+	activeRun.SetResourceCleanup(func(_ context.Context, resource run.Resource) error {
+		removed = append(removed, string(resource.Kind)+"/"+resource.Key)
+		return nil
+	})
+
+	if err := activeRun.Close(ctx, run.LeaseCompleted); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(removed) != 2 {
+		t.Fatalf("removed = %v, want both resources", removed)
+	}
+
+	ledger, err := activeRun.ResourceLedger(context.Background())
+	if err != nil {
+		t.Fatalf("ResourceLedger after close: %v", err)
+	}
+	for _, resource := range ledger.Resources {
+		if resource.State != run.ResourceRemoved {
+			t.Errorf("resource %s state = %q, want removed", resource.Key, resource.State)
+		}
+	}
+
+	lease, err := activeRun.Lease(context.Background())
+	if err != nil {
+		t.Fatalf("Lease after close: %v", err)
+	}
+	if lease.State != run.LeaseCompleted || lease.EndedAt == nil {
+		t.Errorf("terminal lease = %+v", lease)
+	}
+}
+
+func TestOpenRunReconcilesAfterSimulatedCrash(t *testing.T) {
+	stateRoot := t.TempDir()
+	workRoot := t.TempDir()
+	t.Cleanup(func() {
+		removeAllWithRetry(t, stateRoot)
+		removeAllWithRetry(t, workRoot)
+	})
+
+	store, err := run.NewStore(run.StoreOptions{StateDir: stateRoot, WorkDir: workRoot})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() {
+		if err := store.Shutdown(); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	}()
+
+	original, err := store.Create(t.Context())
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	runID := original.ID
+	if err := original.AddResource(t.Context(), run.Resource{Kind: run.ResourceContainer, Key: "container-crash"}); err != nil {
+		t.Fatalf("AddResource: %v", err)
+	}
+	// Simulate a crash after planned-resource persistence and before create is
+	// marked or cleanup begins.
+	if err := original.Cleanup(); err != nil {
+		t.Fatalf("Cleanup after simulated crash: %v", err)
+	}
+
+	reopened, err := store.Open(context.Background(), runID)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if reopened.ID != runID || reopened.OwnerID != original.OwnerID {
+		t.Fatalf("reopened run = %q/%q", reopened.ID, reopened.OwnerID)
+	}
+
+	var removed []string
+	reopened.SetResourceCleanup(func(context.Context, run.Resource) error {
+		return nil
+	})
+	reopened.SetResourceCleanup(func(_ context.Context, resource run.Resource) error {
+		removed = append(removed, resource.Key)
+		return nil
+	})
+	if err := reopened.Close(context.Background(), run.LeaseCompleted); err != nil {
+		t.Fatalf("Close after reopen: %v", err)
+	}
+	if len(removed) != 1 || removed[0] != "container-crash" {
+		t.Fatalf("removed = %v, want container-crash", removed)
+	}
+}
+
+func TestCloseCleanupFailureOverridesCompletedLease(t *testing.T) {
+	activeRun := newTestRun(t)
+	ctx := t.Context()
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceNetwork, Key: "network-one"}); err != nil {
+		t.Fatalf("AddResource: %v", err)
+	}
+	activeRun.SetResourceCleanup(func(context.Context, run.Resource) error {
+		return errors.New("network removal denied")
+	})
+
+	if err := activeRun.Close(ctx, run.LeaseCompleted); err == nil {
+		t.Fatal("Close succeeded despite resource cleanup failure")
+	}
+
+	lease, err := activeRun.Lease(context.Background())
+	if err != nil {
+		t.Fatalf("Lease: %v", err)
+	}
+	if lease.State != run.LeaseFailed {
+		t.Errorf("lease state = %q, want failed after cleanup failure", lease.State)
+	}
+
+	ledger, readErr := activeRun.ResourceLedger(context.Background())
+	if readErr != nil {
+		t.Fatalf("read ledger: %v", readErr)
+	}
+	if ledger.Resources[0].State != run.ResourceCleanupFailed {
+		t.Errorf("resource state = %q, want cleanup-failed", ledger.Resources[0].State)
+	}
+}
+
+func TestCloseMarksCleanupFailures(t *testing.T) {
+	activeRun := newTestRun(t)
+	ctx := t.Context()
+	if err := activeRun.AddResource(ctx, run.Resource{Kind: run.ResourceVolume, Key: "volume-one"}); err != nil {
+		t.Fatalf("AddResource: %v", err)
+	}
+	activeRun.SetResourceCleanup(func(context.Context, run.Resource) error {
+		return errors.New("removal denied")
+	})
+
+	err := activeRun.Close(ctx, run.LeaseFailed)
+	if err == nil {
+		t.Fatal("Close succeeded despite cleanup failure")
+	}
+
+	ledger, readErr := activeRun.ResourceLedger(context.Background())
+	if readErr != nil {
+		t.Fatalf("read ledger: %v", readErr)
+	}
+	state := ledger.Resources[0].State
+	if state != run.ResourceCleanupFailed {
+		t.Errorf("resource state = %q, want cleanup-failed", state)
+	}
+	lease, leaseErr := activeRun.Lease(context.Background())
+	if leaseErr != nil {
+		t.Fatalf("read lease: %v", leaseErr)
+	}
+	if lease.State != run.LeaseFailed {
+		t.Errorf("lease state = %q, want failed", lease.State)
 	}
 }
