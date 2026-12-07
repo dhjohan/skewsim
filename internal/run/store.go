@@ -17,15 +17,43 @@ import (
 
 // Status values are persisted before the equivalent report is emitted.
 const (
-	StateCreated         = "CREATED"
-	StateConfigValidated = "CONFIG_VALIDATED"
-	StateSnapshotting    = "SNAPSHOTTING"
-	StateSnapshotReady   = "SNAPSHOT_READY"
-	StateGating          = "GATING"
-	StateReported        = "REPORTED"
-	StateFailed          = "FAILED"
-	StateCancelled       = "CANCELLED"
+	StateCreated           = "CREATED"
+	StateConfigValidated   = "CONFIG_VALIDATED"
+	StateSnapshotting      = "SNAPSHOTTING"
+	StateSnapshotReady     = "SNAPSHOT_READY"
+	StateGating            = "GATING"
+	StateSandboxPreparing  = "SANDBOX_PREPARING"
+	StateSandboxReady      = "SANDBOX_READY"
+	StateBuildingBase      = "BUILDING_BASE"
+	StateBuildingTarget    = "BUILDING_TARGET"
+	StateSandboxInfraReady = "SANDBOX_INFRA_READY"
+	StateReported          = "REPORTED"
+	StateFailed            = "FAILED"
+	StateCancelled         = "CANCELLED"
 )
+
+// ValidState reports whether status belongs to the documented run state
+// machine. Unknown states are rejected rather than silently persisted.
+func ValidState(status string) bool {
+	switch status {
+	case StateCreated,
+		StateConfigValidated,
+		StateSnapshotting,
+		StateSnapshotReady,
+		StateGating,
+		StateSandboxPreparing,
+		StateSandboxReady,
+		StateBuildingBase,
+		StateBuildingTarget,
+		StateSandboxInfraReady,
+		StateReported,
+		StateFailed,
+		StateCancelled:
+		return true
+	default:
+		return false
+	}
+}
 
 // Store owns the run-scoped state and work location.
 type Store struct {
@@ -89,6 +117,15 @@ func (s *Store) Create(ctx context.Context) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
+	ownerID, err := newOwnerID()
+	if err != nil {
+		return nil, err
+	}
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "unknown"
+	}
+	now := time.Now().UTC()
 
 	stateDir := filepath.Join(s.stateRoot, runID)
 	workDir := filepath.Join(s.workRoot, runID)
@@ -96,27 +133,50 @@ func (s *Store) Create(ctx context.Context) (*Run, error) {
 		return nil, fmt.Errorf("create run state directory: %w", err)
 	}
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		_ = os.RemoveAll(stateDir)
 		return nil, fmt.Errorf("create run work directory: %w", err)
 	}
 
-	record := persisted{
-		SchemaVersion: 1,
-		RunID:         runID,
-		Status:        StateCreated,
-		Phases:        []phaseRecord{},
-		StartedAt:     time.Now().UTC(),
-	}
-	if err := writeJSON(filepath.Join(stateDir, "run.json"), record); err != nil {
-		return nil, err
+	run := &Run{
+		store:     s,
+		ID:        runID,
+		OwnerID:   ownerID,
+		StateDir:  stateDir,
+		WorkDir:   workDir,
+		Hostname:  hostname,
+		PID:       os.Getpid(),
+		CreatedAt: now,
 	}
 
-	run := &Run{
-		store:    s,
-		ID:       runID,
-		StateDir: stateDir,
-		WorkDir:  workDir,
+	cleanupFailedCreate := func() {
+		_ = run.Cleanup()
+		_ = os.RemoveAll(stateDir)
+	}
+
+	record := persisted{
+		SchemaVersion: 2,
+		RunID:         runID,
+		OwnerID:       ownerID,
+		Hostname:      hostname,
+		PID:           run.PID,
+		Status:        StateCreated,
+		Phases:        []phaseRecord{},
+		StartedAt:     now,
+	}
+	if err := writeJSON(filepath.Join(stateDir, "run.json"), record); err != nil {
+		cleanupFailedCreate()
+		return nil, err
+	}
+	if err := run.initializeLease(ctx, now); err != nil {
+		cleanupFailedCreate()
+		return nil, err
+	}
+	if err := run.initializeLedger(ctx, now); err != nil {
+		cleanupFailedCreate()
+		return nil, err
 	}
 	if err := run.Transition(ctx, StateCreated); err != nil {
+		cleanupFailedCreate()
 		return nil, err
 	}
 	return run, nil
@@ -124,11 +184,17 @@ func (s *Store) Create(ctx context.Context) (*Run, error) {
 
 // Run is the durable record for one skewsim invocation.
 type Run struct {
-	store    *Store
-	mu       sync.Mutex
-	ID       string
-	StateDir string
-	WorkDir  string
+	store     *Store
+	mu        sync.Mutex
+	ledgerMu  sync.Mutex
+	leaseMu   sync.Mutex
+	ID        string
+	OwnerID   string
+	StateDir  string
+	WorkDir   string
+	Hostname  string
+	PID       int
+	CreatedAt time.Time
 }
 
 func (r *Run) String() string { return r.ID }
@@ -145,8 +211,8 @@ func (r *Run) Transition(ctx context.Context, status string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if status == "" {
-		return errors.New("run status must not be empty")
+	if !ValidState(status) {
+		return fmt.Errorf("unknown run status %q", status)
 	}
 
 	r.mu.Lock()
@@ -214,6 +280,9 @@ func (s *Store) Shutdown() error {
 type persisted struct {
 	SchemaVersion int           `json:"schemaVersion"`
 	RunID         string        `json:"runId"`
+	OwnerID       string        `json:"ownerId"`
+	Hostname      string        `json:"hostname"`
+	PID           int           `json:"pid"`
 	Status        string        `json:"status"`
 	StartedAt     time.Time     `json:"startedAt"`
 	Phases        []phaseRecord `json:"phases"`
@@ -312,4 +381,12 @@ func newRunID() (string, error) {
 		return "", fmt.Errorf("generate run ID: %w", err)
 	}
 	return "run_" + hex.EncodeToString(buf), nil
+}
+
+func newOwnerID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate owner ID: %w", err)
+	}
+	return "owner_" + hex.EncodeToString(buf), nil
 }

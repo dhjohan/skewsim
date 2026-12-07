@@ -171,6 +171,9 @@ Important report fields:
 
 ## State and work directories
 
+The durable run-state, resource-ledger, and lease contract is documented in
+[`docs/run-lifecycle.md`](docs/run-lifecycle.md).
+
 By default:
 
 - Durable run records use the platform cache directory under

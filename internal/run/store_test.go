@@ -11,8 +11,14 @@ import (
 )
 
 func TestStoreCreatesIsolatedRunsAndCleansUp(t *testing.T) {
-	stateRoot := filepath.Join(t.TempDir(), "state")
-	workRoot := filepath.Join(t.TempDir(), "work")
+	stateBase := t.TempDir()
+	workBase := t.TempDir()
+	t.Cleanup(func() {
+		removeAllWithRetry(t, stateBase)
+		removeAllWithRetry(t, workBase)
+	})
+	stateRoot := filepath.Join(stateBase, "state")
+	workRoot := filepath.Join(workBase, "work")
 	if err := os.MkdirAll(stateRoot, 0o700); err != nil {
 		t.Fatalf("create state root: %v", err)
 	}
@@ -68,15 +74,7 @@ func TestStoreCreatesIsolatedRunsAndCleansUp(t *testing.T) {
 }
 
 func TestTransitionPersistsStatus(t *testing.T) {
-	store, err := run.NewStore(run.StoreOptions{StateDir: t.TempDir(), WorkDir: t.TempDir()})
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	activeRun, err := store.Create(context.Background())
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	defer activeRun.Cleanup()
+	activeRun := newTestRun(t)
 
 	if err := activeRun.Transition(context.Background(), run.StateReported); err != nil {
 		t.Fatalf("Transition: %v", err)
