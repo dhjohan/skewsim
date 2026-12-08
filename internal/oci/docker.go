@@ -1,6 +1,7 @@
 package oci
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
@@ -1080,30 +1082,44 @@ func (d *DockerRuntime) WaitContainer(ctx context.Context, id string) (Container
 	waiter := cli.ContainerWait(ctx, id, client.ContainerWaitOptions{
 		Condition: container.WaitConditionNotRunning,
 	})
-	statusCh := waiter.Result
-	errCh := waiter.Error
+	status, err := waitForContainerStatus(ctx, id, waiter.Result, waiter.Error)
+	if err != nil {
+		return ContainerResult{}, err
+	}
+
+	// Inspect with a detached context so a caller that cancels immediately
+	// after wait does not lose the valid exit result.
+	inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer inspectCancel()
+	info, inspectErr := d.InspectContainer(inspectCtx, id)
+	return containerResultFromWait(status, id, info, inspectErr)
+}
+
+// waitForContainerStatus resolves the daemon wait outcome from the status and
+// error channels returned by the client. A closed status channel without a
+// status is a failure, never a successful zero exit.
+func waitForContainerStatus(
+	ctx context.Context,
+	id string,
+	statusCh <-chan container.WaitResponse,
+	errCh <-chan error,
+) (container.WaitResponse, error) {
 	select {
 	case <-ctx.Done():
-		return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, ctx.Err())
+		return container.WaitResponse{}, NewError(FailureContainerWait, "wait for container "+id, ctx.Err())
 	case waitErr := <-errCh:
 		if waitErr != nil {
-			return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, waitErr)
+			return container.WaitResponse{}, NewError(FailureContainerWait, "wait for container "+id, waitErr)
 		}
-		return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, errors.New("wait stream ended without a status"))
+		return container.WaitResponse{}, NewError(FailureContainerWait, "wait for container "+id, errors.New("wait stream ended without a status"))
 	case status, ok := <-statusCh:
 		if !ok {
-			return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, errors.New("wait channel closed without a status"))
+			return container.WaitResponse{}, NewError(FailureContainerWait, "wait for container "+id, errors.New("wait channel closed without a status"))
 		}
 		if status.Error != nil {
-			return ContainerResult{}, NewError(FailureContainerWait, "wait for container "+id, errors.New(status.Error.Message))
+			return container.WaitResponse{}, NewError(FailureContainerWait, "wait for container "+id, errors.New(status.Error.Message))
 		}
-
-		// Inspect with a detached context so a caller that cancels immediately
-		// after wait does not lose the valid exit result.
-		inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer inspectCancel()
-		info, inspectErr := d.InspectContainer(inspectCtx, id)
-		return containerResultFromWait(status, id, info, inspectErr)
+		return status, nil
 	}
 }
 
@@ -1125,13 +1141,93 @@ func containerResultFromWait(
 		}
 		return result, NewError(FailureContainerInspect, "inspect container after wait "+id, inspectErr)
 	}
+	// The wait response is authoritative for the exit code. Inspection only
+	// enriches the result with OOM and liveness metadata.
 	result.OOMKilled = inspect.OOMKilled
 	result.OOMKnown = true
 	result.Error = inspect.Error
-	if inspect.Running && inspect.ExitCode != result.ExitCode {
-		result.ExitCode = inspect.ExitCode
-	}
 	return result, nil
+}
+
+// ReadContainerLogs captures a bounded amount of stdout and stderr from a
+// container. The daemon multiplexes both streams over a single HTTP body, so
+// the response is demultiplexed per stream and truncated independently. On a
+// demultiplexing failure the partially captured output is returned together
+// with the classified error.
+func (d *DockerRuntime) ReadContainerLogs(ctx context.Context, id string, opts LogOptions) (ContainerLogs, error) {
+	if strings.TrimSpace(id) == "" {
+		return ContainerLogs{}, NewError(FailureContainerLogs, "validate container", errors.New("container ID is required"))
+	}
+	if opts.MaxBytesPerStream <= 0 {
+		return ContainerLogs{}, NewError(FailureContainerLogs, "validate log options", errors.New("MaxBytesPerStream must be greater than zero"))
+	}
+	cli, err := d.runtime("read container logs")
+	if err != nil {
+		return ContainerLogs{}, err
+	}
+	stream, err := cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+	})
+	if err != nil {
+		return ContainerLogs{}, NewError(FailureContainerLogs, "read logs for container "+id, err)
+	}
+	defer stream.Close()
+
+	logs, err := demultiplexContainerLogs(stream, opts.MaxBytesPerStream)
+	if err != nil {
+		return logs, NewError(FailureContainerLogs, "read logs for container "+id, err)
+	}
+	return logs, nil
+}
+
+// demultiplexContainerLogs splits a Docker multiplexed log stream into its
+// stdout and stderr streams. Each stream is captured up to maxBytesPerStream
+// bytes; overflow is reported through the truncation flags instead of growing
+// the capture without bound.
+func demultiplexContainerLogs(src io.Reader, maxBytesPerStream int64) (ContainerLogs, error) {
+	stdout := &boundedLogWriter{limit: maxBytesPerStream}
+	stderr := &boundedLogWriter{limit: maxBytesPerStream}
+	_, err := stdcopy.StdCopy(stdout, stderr, src)
+	return ContainerLogs{
+		Stdout:          stdout.bytes(),
+		Stderr:          stderr.bytes(),
+		StdoutTruncated: stdout.truncated,
+		StderrTruncated: stderr.truncated,
+	}, err
+}
+
+// boundedLogWriter captures at most limit bytes. It reports the full write
+// length so the demultiplexer keeps consuming frames for the other stream
+// after one stream reaches its limit.
+type boundedLogWriter struct {
+	buf       bytes.Buffer
+	limit     int64
+	truncated bool
+}
+
+func (w *boundedLogWriter) Write(p []byte) (int, error) {
+	remaining := w.limit - int64(w.buf.Len())
+	if remaining <= 0 {
+		if len(p) > 0 {
+			w.truncated = true
+		}
+		return len(p), nil
+	}
+	if int64(len(p)) <= remaining {
+		w.buf.Write(p)
+		return len(p), nil
+	}
+	w.buf.Write(p[:remaining])
+	w.truncated = true
+	return len(p), nil
+}
+
+func (w *boundedLogWriter) bytes() []byte {
+	if w.buf.Len() == 0 {
+		return nil
+	}
+	return w.buf.Bytes()
 }
 
 // StopContainer requests graceful termination. A zero grace period requests an
@@ -1160,7 +1256,7 @@ func (d *DockerRuntime) StopContainer(ctx context.Context, id string, grace time
 // KillContainer forcibly terminates a container.
 func (d *DockerRuntime) KillContainer(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
-		return NewError(FailureContainerStop, "validate container", errors.New("container ID is required"))
+		return NewError(FailureContainerKill, "validate container", errors.New("container ID is required"))
 	}
 	cli, err := d.runtime("kill container")
 	if err != nil {

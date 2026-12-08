@@ -32,6 +32,30 @@ const (
 // terminal lease state.
 var ErrLeaseTerminal = errors.New("run lease is terminal")
 
+// ErrHeartbeatLost means the run lease could no longer be kept fresh because a
+// heartbeat write kept failing. Values delivered on Heartbeat.Failures wrap
+// this sentinel so callers can match it with errors.Is while the underlying
+// write failure stays reachable through errors.Unwrap.
+var ErrHeartbeatLost = errors.New("run heartbeat lost")
+
+// heartbeatLostError is the single delivery shape for persistent heartbeat
+// failures. It keeps one Unwrap chain so errors.Is(err, ErrHeartbeatLost)
+// succeeds and errors.Unwrap(err) returns the write failure that lost the
+// heartbeat, instead of hiding the cause behind a multi-error tree.
+type heartbeatLostError struct {
+	cause error
+}
+
+func (e heartbeatLostError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrHeartbeatLost.Error(), e.cause.Error())
+}
+
+func (e heartbeatLostError) Unwrap() error { return e.cause }
+
+// Is reports the sentinel match so the wrapper is recognizable without forcing
+// callers to inspect the message.
+func (e heartbeatLostError) Is(target error) bool { return target == ErrHeartbeatLost }
+
 // LeaseState is the durable liveness state used by the future reaper.
 type LeaseState string
 
@@ -137,6 +161,19 @@ func (r *Run) SetLeaseState(ctx context.Context, next LeaseState) error {
 // Heartbeat refreshes the liveness timestamp. Heartbeats are ignored after the
 // lease reaches a terminal state.
 func (r *Run) Heartbeat(ctx context.Context) error {
+	err := r.heartbeatRefresh(ctx)
+	if errors.Is(err, ErrLeaseTerminal) {
+		return nil
+	}
+	return err
+}
+
+// heartbeatRefresh re-reads the lease and persists the liveness timestamp in a
+// single leaseMu critical section. Unlike the exported Heartbeat it reports a
+// terminal lease with ErrLeaseTerminal instead of silently skipping the write,
+// so heartbeat startup cannot register a goroutine whose first refresh is a
+// no-op against a closing run.
+func (r *Run) heartbeatRefresh(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -149,7 +186,7 @@ func (r *Run) Heartbeat(ctx context.Context) error {
 		return err
 	}
 	if lease.State.Terminal() {
-		return nil
+		return ErrLeaseTerminal
 	}
 
 	now := time.Now().UTC()
@@ -172,7 +209,9 @@ type Heartbeat struct {
 	reported bool
 }
 
-// Failures receives persistent heartbeat-write errors.
+// Failures receives persistent heartbeat-write errors. It is the single
+// delivery point: every value wraps ErrHeartbeatLost and is sent exactly once,
+// after which the channel is closed.
 func (h *Heartbeat) Failures() <-chan error {
 	if h == nil {
 		return nil
@@ -181,6 +220,14 @@ func (h *Heartbeat) Failures() <-chan error {
 }
 
 // StartHeartbeat writes an immediate heartbeat, then refreshes it at interval.
+//
+// The whole startup is one heartbeatMu critical section (lock order:
+// heartbeatMu before leaseMu, see Run). Validation, the initial durable write,
+// and registration therefore cannot interleave with another start or with a
+// terminal lease transition, so a racing Close either fails the start with
+// ErrLeaseTerminal or is observed by a goroutine that is already registered.
+// The goroutine is only launched after every check has passed, so a rejected
+// start leaves neither a registered heartbeat nor a live goroutine.
 func (r *Run) StartHeartbeat(ctx context.Context, interval time.Duration) (*Heartbeat, error) {
 	if interval <= 0 {
 		return nil, fmt.Errorf("heartbeat interval must be positive")
@@ -190,12 +237,11 @@ func (r *Run) StartHeartbeat(ctx context.Context, interval time.Duration) (*Hear
 	}
 
 	r.heartbeatMu.Lock()
+	defer r.heartbeatMu.Unlock()
+
 	if r.heartbeat != nil {
-		r.heartbeatMu.Unlock()
 		return nil, errors.New("heartbeat already active for this run")
 	}
-	r.heartbeatMu.Unlock()
-
 	lease, err := r.Lease(ctx)
 	if err != nil {
 		return nil, err
@@ -203,7 +249,7 @@ func (r *Run) StartHeartbeat(ctx context.Context, interval time.Duration) (*Hear
 	if lease.State.Terminal() {
 		return nil, ErrLeaseTerminal
 	}
-	if err := r.Heartbeat(ctx); err != nil {
+	if err := r.heartbeatRefresh(ctx); err != nil {
 		return nil, err
 	}
 
@@ -214,11 +260,8 @@ func (r *Run) StartHeartbeat(ctx context.Context, interval time.Duration) (*Hear
 		done:     make(chan struct{}),
 		failures: make(chan error, 1),
 	}
-
-	r.heartbeatMu.Lock()
 	r.heartbeat = heartbeat
-	r.heartbeatMu.Unlock()
-	go heartbeat.run(child, r, interval)
+	go heartbeat.run(child, interval)
 	return heartbeat, nil
 }
 
@@ -230,7 +273,8 @@ func (r *Run) HasActiveHeartbeat() bool {
 	return r.heartbeat != nil
 }
 
-// Stop is idempotent and waits for the heartbeat goroutine to exit.
+// Stop is idempotent and waits for the heartbeat goroutine to exit. It returns
+// the recorded persistent failure, if any, which wraps ErrHeartbeatLost.
 func (h *Heartbeat) Stop() error {
 	if h == nil {
 		return nil
@@ -238,6 +282,9 @@ func (h *Heartbeat) Stop() error {
 	h.once.Do(func() {
 		h.cancel()
 		<-h.done
+		// The goroutine unregisters itself before closing done, so this is a
+		// defensive no-op; keeping it preserves the "never stale" invariant if
+		// the goroutine's exit path ever changes.
 		if h.runner != nil {
 			h.runner.unregisterHeartbeat(h)
 		}
@@ -248,8 +295,27 @@ func (h *Heartbeat) Stop() error {
 	return h.err
 }
 
-func (h *Heartbeat) run(ctx context.Context, activeRun *Run, interval time.Duration) {
-	defer close(h.done)
+// run ticks until Stop cancels the child context, the parent context is
+// cancelled, a persistent write failure is delivered, or the lease reaches a
+// terminal state. It always unregisters itself before signalling done so a
+// heartbeat can never outlive its goroutine.
+func (h *Heartbeat) run(ctx context.Context, interval time.Duration) {
+	if h.runner == nil {
+		close(h.done)
+		return
+	}
+	defer func() {
+		h.runner.unregisterHeartbeat(h)
+		close(h.done)
+	}()
+
+	// Re-check the lease before taking ownership of the ticker. A terminal
+	// transition that raced startup must end this goroutine immediately
+	// instead of leaving it registered (and latent) for Close to discover.
+	if lease, err := h.runner.Lease(ctx); err == nil && lease.State.Terminal() {
+		return
+	}
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -258,26 +324,35 @@ func (h *Heartbeat) run(ctx context.Context, activeRun *Run, interval time.Durat
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := activeRun.Heartbeat(ctx); err != nil {
-				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return
-				}
-				h.recordError(fmt.Errorf("write run heartbeat: %w", err))
+			err := h.runner.heartbeatRefresh(ctx)
+			switch {
+			case err == nil:
+			case errors.Is(err, ErrLeaseTerminal):
+				// The run closed its lease; stopping quietly is correct, not a
+				// lost heartbeat.
+				return
+			case ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+				return
+			default:
+				h.recordError(err)
 				return
 			}
 		}
 	}
 }
 
+// recordError persists the first persistent failure and delivers it exactly
+// once on Failures, wrapping ErrHeartbeatLost.
 func (h *Heartbeat) recordError(err error) {
+	lost := heartbeatLostError{cause: err}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.err = err
+	h.err = lost
 	if h.reported {
 		return
 	}
 	h.reported = true
-	h.failures <- err
+	h.failures <- lost
 	close(h.failures)
 }
 
