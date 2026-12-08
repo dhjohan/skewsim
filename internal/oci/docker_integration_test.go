@@ -106,13 +106,18 @@ func TestDockerRuntimeContainerLifecycleIntegration(t *testing.T) {
 	})
 
 	container, err := runtime.CreateContainer(baseCtx, oci.ContainerSpec{
-		Name:        fmt.Sprintf("skewsim-test-%d-container", time.Now().UnixNano()),
-		Image:       image.Reference,
-		NetworkMode: network.Name,
-		Command:     []string{"sh", "-c", "printf 'skewsim-integration'; exit 7"},
-		MemoryBytes: 64 * 1024 * 1024,
-		PidsLimit:   128,
-		CPUs:        0.5,
+		Name:           fmt.Sprintf("skewsim-test-%d-container", time.Now().UnixNano()),
+		Image:          image.Reference,
+		NetworkMode:    network.Name,
+		User:           "1000:1000",
+		ReadOnlyRootfs: true,
+		CapDrop:        []string{"ALL"},
+		SecurityOpt:    []string{"no-new-privileges:true"},
+		Command:        []string{"sh", "-c", "printf 'skewsim-integration'; exit 7"},
+		MemoryBytes:    64 * 1024 * 1024,
+		PidsLimit:      128,
+		CPUs:           0.5,
+		Tmpfs:          map[string]string{"/tmp": "size=64m,noexec,nosuid,nodev"},
 	})
 	if err != nil {
 		t.Fatalf("CreateContainer: %v", err)

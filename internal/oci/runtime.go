@@ -120,8 +120,9 @@ const (
 	MountTmpfs  MountType = "tmpfs"
 )
 
-// MountSpec is a container mount. Policy validation is intentionally separate
-// from transport mapping and will be added with the sandbox policy phase.
+// MountSpec is a runtime-neutral container mount. The trusted sandbox policy
+// layer decides which mounts are allowed; the adapter retains defense-in-depth
+// validation so no caller can bypass the policy through this type.
 type MountSpec struct {
 	Type            MountType
 	Source          string
@@ -133,7 +134,8 @@ type MountSpec struct {
 
 // ContainerSpec contains the full lifecycle and security request for a
 // container. Zero values must not silently weaken a caller's explicit policy;
-// Step 3 will validate required hardening before this adapter is invoked.
+// the Docker adapter validates the hardening contract before it invokes the
+// daemon, and internal/sandbox compiles only fixed policy values.
 type ContainerSpec struct {
 	Name           string
 	Image          string

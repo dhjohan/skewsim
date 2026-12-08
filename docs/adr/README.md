@@ -9,3 +9,4 @@
 - [0009 — Trusted orchestrator and Docker-first runtime abstraction](0009-docker-first-runtime-abstraction.md)
 - [0010 — Run lifecycle and runtime safety remediation](0010-run-and-runtime-safety-remediation.md)
 - [0011 — Docker SDK modularization](0011-docker-sdk-modularization.md)
+- [0012 — Hardened sandbox policy](0012-hardened-sandbox-policy.md)

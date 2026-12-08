@@ -30,6 +30,7 @@ const (
 	FailureContainerStop         FailureKind = "CONTAINER_STOP_FAILED"
 	FailureContainerKill         FailureKind = "CONTAINER_KILL_FAILED"
 	FailureContainerRemove       FailureKind = "CONTAINER_REMOVE_FAILED"
+	FailureSandboxPolicy         FailureKind = "SANDBOX_POLICY_VIOLATION"
 	FailureNetworkCreate         FailureKind = "NETWORK_CREATION_FAILED"
 	FailureNetworkRemove         FailureKind = "NETWORK_REMOVE_FAILED"
 	FailureVolumeCreate          FailureKind = "VOLUME_CREATION_FAILED"

@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -388,40 +391,18 @@ func (d *DockerRuntime) RemoveVolume(ctx context.Context, name string, force boo
 
 // CreateContainer creates but does not start a container. AutoRemove is always
 // disabled so the orchestrator can inspect exit state and clean up explicitly.
+//
+// The complete sandbox policy is evaluated locally first. A definition that
+// violates the contract is reported as FailureSandboxPolicy before the Docker
+// client is consulted, never as a daemon-connectivity failure, so callers can
+// distinguish a rejected build definition from an unavailable runtime.
 func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec) (Resource, error) {
-	if spec.Privileged {
-		return Resource{}, NewError(FailureContainerCreate, "validate container privileges", errors.New("privileged containers are not permitted"))
-	}
-	mounts, err := dockerMounts(spec.Mounts)
-	if err != nil {
-		return Resource{}, NewError(FailureContainerCreate, "validate mounts", err)
-	}
-	if strings.TrimSpace(spec.Name) == "" {
-		return Resource{}, NewError(FailureContainerCreate, "validate container", errors.New("container name is required"))
-	}
-	if strings.TrimSpace(spec.Image) == "" {
-		return Resource{}, NewError(FailureContainerCreate, "validate container", errors.New("container image is required"))
-	}
-
-	networkMode := strings.TrimSpace(spec.NetworkMode)
-	if networkMode == "" {
-		networkMode = "none"
-	}
-	if networkMode == "host" {
-		return Resource{}, NewError(FailureContainerCreate, "validate container network", errors.New("host network mode is not permitted"))
+	if err := validateContainerPolicy(spec); err != nil {
+		return Resource{}, err
 	}
 	cli, err := d.runtime("create container")
 	if err != nil {
 		return Resource{}, err
-	}
-	if spec.MemoryBytes <= 0 {
-		return Resource{}, NewError(FailureContainerCreate, "validate container resources", errors.New("memory limit must be greater than zero"))
-	}
-	if spec.PidsLimit <= 0 {
-		return Resource{}, NewError(FailureContainerCreate, "validate container resources", errors.New("PID limit must be greater than zero"))
-	}
-	if spec.CPUs <= 0 {
-		return Resource{}, NewError(FailureContainerCreate, "validate container resources", errors.New("CPU limit must be greater than zero"))
 	}
 
 	var containerPlatform *ocispec.Platform
@@ -446,8 +427,11 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 	if spec.CPUs > 0 {
 		nanoCPUs = int64(math.Round(spec.CPUs * 1_000_000_000))
 	}
-	if !hasSecurityOption(spec.SecurityOpt, "no-new-privileges") {
-		spec.SecurityOpt = append(append([]string(nil), spec.SecurityOpt...), "no-new-privileges:true")
+	mounts, err := dockerMounts(spec.Mounts)
+	if err != nil {
+		// Unreachable through CreateContainer: policy validation already
+		// rejected the definition. Fail closed rather than weaken it.
+		return Resource{}, NewError(FailureSandboxPolicy, "validate container mounts", err)
 	}
 
 	response, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
@@ -464,7 +448,7 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 		},
 		HostConfig: &container.HostConfig{
 			AutoRemove:     false,
-			NetworkMode:    container.NetworkMode(networkMode),
+			NetworkMode:    container.NetworkMode(sandboxNetworkMode(spec.NetworkMode)),
 			Privileged:     spec.Privileged,
 			ReadonlyRootfs: spec.ReadOnlyRootfs,
 			CapDrop:        append([]string(nil), spec.CapDrop...),
@@ -492,19 +476,439 @@ func (d *DockerRuntime) CreateContainer(ctx context.Context, spec ContainerSpec)
 	}, nil
 }
 
+// Sandbox policy bounds. Every value is finite and small enough that a rejected
+// build definition is a policy decision rather than an operational tuning knob.
+const (
+	sandboxMaxMemoryBytes int64   = 4 * 1024 * 1024 * 1024
+	sandboxMaxPidsLimit   int64   = 512
+	sandboxMaxTmpfsBytes  int64   = 512 * 1024 * 1024
+	sandboxMaxCPUs        float64 = 4
+)
+
+// sandboxProtectedPaths are mount targets that would expose or shadow the
+// runtime namespace and are rejected for every mount type.
+var sandboxProtectedPaths = []string{"/", "/proc", "/sys", "/dev"}
+
+// sandboxProtectedTmpfsPaths extends the mount blacklist with /etc: an empty
+// tmpfs there hides container identity and breaks tooling that reads it.
+var sandboxProtectedTmpfsPaths = []string{"/", "/proc", "/sys", "/dev", "/etc"}
+
+// sandboxCapabilityOptions are security options that grant capabilities rather
+// than drop them. Capabilities belong to CapAdd, which the sandbox contract
+// does not expose.
+var sandboxCapabilityOptions = []string{"cap-add", "cap_add", "capabilities", "caps"}
+
+// validateContainerPolicy enforces the complete sandbox contract locally. It
+// runs before any Docker client interaction so an invalid definition is always
+// classified as FailureSandboxPolicy, never as an unavailable daemon.
+func validateContainerPolicy(spec ContainerSpec) error {
+	if err := validateContainerIdentity(spec); err != nil {
+		return NewError(FailureSandboxPolicy, "validate container", err)
+	}
+	if err := validateExecutionMode(spec); err != nil {
+		return NewError(FailureSandboxPolicy, "validate container execution mode", err)
+	}
+	if err := validateSecurityPolicy(spec); err != nil {
+		return NewError(FailureSandboxPolicy, "validate container security", err)
+	}
+	if err := validateResourcePolicy(spec); err != nil {
+		return NewError(FailureSandboxPolicy, "validate container resources", err)
+	}
+	if err := validateTmpfsPolicy(spec.Tmpfs); err != nil {
+		return NewError(FailureSandboxPolicy, "validate container tmpfs", err)
+	}
+	if _, err := dockerMounts(spec.Mounts); err != nil {
+		return NewError(FailureSandboxPolicy, "validate container mounts", err)
+	}
+	// Tmpfs and mount targets are validated separately above, then checked
+	// against each other: an overlap silently changes what the build can write.
+	if err := validateTargetOverlap(spec.Tmpfs, spec.Mounts); err != nil {
+		return NewError(FailureSandboxPolicy, "validate container mount targets", err)
+	}
+	return nil
+}
+
+// validateTargetOverlap rejects a definition where a tmpfs target duplicates or
+// nests a mount target, in either direction. Both collections are individually
+// valid by the time this runs, so only the pairwise relationship remains.
+func validateTargetOverlap(tmpfs map[string]string, specs []MountSpec) error {
+	if len(tmpfs) == 0 || len(specs) == 0 {
+		return nil
+	}
+	tmpfsTargets := make([]string, 0, len(tmpfs))
+	for target := range tmpfs {
+		cleaned := strings.TrimSpace(target)
+		// Malformed targets are reported by their own validators.
+		if cleaned == "" || !isAbsoluteCleanPath(cleaned) {
+			continue
+		}
+		tmpfsTargets = append(tmpfsTargets, cleaned)
+	}
+	slices.Sort(tmpfsTargets)
+	for i, spec := range specs {
+		target := strings.TrimSpace(spec.Target)
+		if target == "" || !isAbsoluteCleanPath(target) {
+			continue
+		}
+		// targetsConflict is symmetric, so one pass covers both orderings.
+		for _, tmpfsTarget := range tmpfsTargets {
+			if targetsConflict(target, tmpfsTarget) {
+				return fmt.Errorf("mount %d target %q conflicts with tmpfs target %q", i, target, tmpfsTarget)
+			}
+		}
+	}
+	return nil
+}
+
+// validateContainerIdentity rejects empty definitions and control characters in
+// every string the daemon would interpret.
+func validateContainerIdentity(spec ContainerSpec) error {
+	if err := requireNoControlCharacters("container name", spec.Name); err != nil {
+		return err
+	}
+	if strings.TrimSpace(spec.Name) == "" {
+		return errors.New("container name is required")
+	}
+	if err := requireNoControlCharacters("container image", spec.Image); err != nil {
+		return err
+	}
+	if strings.TrimSpace(spec.Image) == "" {
+		return errors.New("container image is required")
+	}
+	for i, argument := range spec.Command {
+		if err := requireNoControlCharacters(fmt.Sprintf("command argument %d", i), argument); err != nil {
+			return err
+		}
+	}
+	for i, argument := range spec.Entrypoint {
+		if err := requireNoControlCharacters(fmt.Sprintf("entrypoint argument %d", i), argument); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateExecutionMode rejects privileged containers and network modes that
+// share a namespace with the host or another container.
+func validateExecutionMode(spec ContainerSpec) error {
+	if spec.Privileged {
+		return errors.New("privileged containers are not permitted")
+	}
+	mode := strings.ToLower(strings.TrimSpace(spec.NetworkMode))
+	switch {
+	case mode == "default":
+		return errors.New(`network mode "default" is not permitted`)
+	case strings.HasPrefix(mode, "host"):
+		return errors.New("host network mode is not permitted")
+	case strings.HasPrefix(mode, "container:"):
+		return fmt.Errorf("container namespace network mode %q is not permitted", spec.NetworkMode)
+	}
+	return nil
+}
+
+// validateSecurityPolicy enforces the non-negotiable hardening contract: a
+// numeric non-root user, a read-only root filesystem, a full capability drop,
+// explicit no-new-privileges, and a real seccomp profile.
+func validateSecurityPolicy(spec ContainerSpec) error {
+	if err := validateSandboxUser(spec.User); err != nil {
+		return err
+	}
+	if !spec.ReadOnlyRootfs {
+		return errors.New("read-only root filesystem is required")
+	}
+	if !hasCapabilityDrop(spec.CapDrop) {
+		return errors.New(`capability drop must include "ALL"`)
+	}
+	return validateSecurityOptions(spec.SecurityOpt)
+}
+
+// validateSandboxUser requires an explicit numeric uid:gid. Names resolve
+// differently per image, so the sandbox refuses to guess an identity.
+func validateSandboxUser(user string) error {
+	if user == "" {
+		return errors.New("container user must be numeric uid:gid")
+	}
+	parts := strings.Split(user, ":")
+	if len(parts) != 2 {
+		return fmt.Errorf("container user %q must be exactly uid:gid", user)
+	}
+	uid, uidErr := parsePositiveID(parts[0])
+	if uidErr != nil {
+		return fmt.Errorf("container user %q: uid %w", user, uidErr)
+	}
+	gid, gidErr := parsePositiveID(parts[1])
+	if gidErr != nil {
+		return fmt.Errorf("container user %q: gid %w", user, gidErr)
+	}
+	if uid == 0 || gid == 0 {
+		return fmt.Errorf("container user %q must not run as root", user)
+	}
+	return nil
+}
+
+// parsePositiveID accepts only decimal digits, so signs, whitespace, NUL bytes,
+// and name components are all rejected before they reach the runtime.
+func parsePositiveID(value string) (int64, error) {
+	if value == "" {
+		return 0, errors.New("must be a positive decimal number")
+	}
+	for _, digit := range value {
+		if digit < '0' || digit > '9' {
+			return 0, fmt.Errorf("must be a positive decimal number, got %q", value)
+		}
+	}
+	id, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("must be a positive decimal number, got %q", value)
+	}
+	if id <= 0 {
+		return 0, errors.New("must be greater than zero")
+	}
+	return id, nil
+}
+
+// hasCapabilityDrop reports whether every capability is dropped.
+func hasCapabilityDrop(capDrop []string) bool {
+	for _, capability := range capDrop {
+		if strings.EqualFold(strings.TrimSpace(capability), "ALL") {
+			return true
+		}
+	}
+	return false
+}
+
+// validateSecurityOptions rejects capability grants, disabled seccomp, disabled
+// AppArmor, and a missing or malformed no-new-privileges option. Hardening is
+// never added implicitly: a caller who does not ask for it does not get it.
+func validateSecurityOptions(options []string) error {
+	noNewPrivileges := false
+	for i, option := range options {
+		if err := requireNoControlCharacters(fmt.Sprintf("security option %d", i), option); err != nil {
+			return err
+		}
+		key, value := splitSecurityOption(option)
+		if containsString(sandboxCapabilityOptions, key) {
+			return fmt.Errorf("security option %d (%q) grants capabilities", i, option)
+		}
+		switch key {
+		case "no-new-privileges":
+			if value != "true" {
+				return fmt.Errorf("security option %d (%q) must be exactly no-new-privileges:true", i, option)
+			}
+			noNewPrivileges = true
+		case "seccomp":
+			// An unnamed profile is meaningless and "unconfined" turns the
+			// defense off, so both are policy violations rather than daemon
+			// rejections.
+			if strings.TrimSpace(value) == "" {
+				return fmt.Errorf("security option %d (%q) must name a seccomp profile", i, option)
+			}
+			if strings.EqualFold(strings.TrimSpace(value), "unconfined") {
+				return fmt.Errorf("security option %d (%q) disables seccomp", i, option)
+			}
+		case "apparmor":
+			// "unconfined" disables mandatory access control, in any casing.
+			if strings.TrimSpace(value) == "" {
+				return fmt.Errorf("security option %d (%q) must name an apparmor profile", i, option)
+			}
+			if strings.EqualFold(strings.TrimSpace(value), "unconfined") {
+				return fmt.Errorf("security option %d (%q) disables AppArmor", i, option)
+			}
+		}
+	}
+	if !noNewPrivileges {
+		return errors.New(`security option no-new-privileges:true is required`)
+	}
+	return nil
+}
+
+// splitSecurityOption returns the normalized key and the raw value of a
+// Docker security option. Docker accepts both "key=value" and "key:value".
+func splitSecurityOption(option string) (key, value string) {
+	trimmed := strings.TrimSpace(option)
+	index := strings.IndexAny(trimmed, "=:")
+	if index < 0 {
+		return strings.ToLower(trimmed), ""
+	}
+	return strings.ToLower(strings.TrimSpace(trimmed[:index])), trimmed[index+1:]
+}
+
+// validateResourcePolicy bounds the finite resource contract.
+func validateResourcePolicy(spec ContainerSpec) error {
+	if math.IsNaN(spec.CPUs) || math.IsInf(spec.CPUs, 0) {
+		return fmt.Errorf("CPU limit must be a finite number, got %v", spec.CPUs)
+	}
+	if spec.CPUs <= 0 || spec.CPUs > sandboxMaxCPUs {
+		return fmt.Errorf("CPU limit must be greater than zero and at most %g", sandboxMaxCPUs)
+	}
+	if spec.MemoryBytes <= 0 {
+		return errors.New("memory limit must be greater than zero")
+	}
+	if spec.MemoryBytes > sandboxMaxMemoryBytes {
+		return fmt.Errorf("memory limit %d exceeds the %d byte maximum", spec.MemoryBytes, sandboxMaxMemoryBytes)
+	}
+	if spec.PidsLimit <= 0 {
+		return errors.New("PID limit must be greater than zero")
+	}
+	if spec.PidsLimit > sandboxMaxPidsLimit {
+		return fmt.Errorf("PID limit %d exceeds the maximum of %d", spec.PidsLimit, sandboxMaxPidsLimit)
+	}
+	return nil
+}
+
+// validateTmpfsPolicy bounds tmpfs mount points declared with the container.
+func validateTmpfsPolicy(entries map[string]string) error {
+	for target, optionValue := range entries {
+		if err := requireNoControlCharacters("tmpfs target", target); err != nil {
+			return err
+		}
+		cleaned := strings.TrimSpace(target)
+		if cleaned == "" {
+			return errors.New("tmpfs target is required")
+		}
+		if !isAbsoluteCleanPath(cleaned) {
+			return fmt.Errorf("tmpfs target %q must be an absolute cleaned path", target)
+		}
+		if isProtectedPath(cleaned, sandboxProtectedTmpfsPaths) {
+			return fmt.Errorf("tmpfs target %q is a protected path", target)
+		}
+		if err := validateTmpfsOptions(cleaned, optionValue); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateTmpfsOptions requires exactly one bounded size option and rejects
+// options that relax the tmpfs hardening.
+func validateTmpfsOptions(target, optionValue string) error {
+	if err := requireNoControlCharacters("tmpfs options for "+target, optionValue); err != nil {
+		return err
+	}
+	if strings.TrimSpace(optionValue) == "" {
+		return fmt.Errorf("tmpfs %s: options must not be empty", target)
+	}
+	sizes := 0
+	for _, option := range strings.Split(optionValue, ",") {
+		entry := strings.TrimSpace(option)
+		if entry == "" {
+			return fmt.Errorf("tmpfs %s: options must not contain empty entries", target)
+		}
+		name, value := splitSecurityOption(entry)
+		switch strings.ToLower(name) {
+		case "suid", "dev":
+			return fmt.Errorf("tmpfs %s: option %q is not permitted", target, name)
+		case "size":
+			sizes++
+			size, err := parseByteSize(value)
+			if err != nil {
+				return fmt.Errorf("tmpfs %s: %w", target, err)
+			}
+			if size <= 0 || size > sandboxMaxTmpfsBytes {
+				return fmt.Errorf("tmpfs %s: size must be greater than zero and at most %d bytes, got %q", target, sandboxMaxTmpfsBytes, value)
+			}
+		}
+	}
+	if sizes != 1 {
+		return fmt.Errorf("tmpfs %s: exactly one size option is required, found %d", target, sizes)
+	}
+	return nil
+}
+
+// parseByteSize reads a Docker-style RAM size: an integer optionally followed
+// by a binary unit suffix. The sandbox bound applies to the multiplied result,
+// so "600m" is rejected even though 600 alone is below the limit, and the bound
+// is compared against the scaled quotient first so an oversized numeric token
+// is rejected before it can overflow int64.
+func parseByteSize(value string) (int64, error) {
+	cleaned := strings.TrimSpace(value)
+	digits := 0
+	for digits < len(cleaned) && cleaned[digits] >= '0' && cleaned[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 {
+		return 0, fmt.Errorf("size %q must start with a positive integer", value)
+	}
+	size, err := strconv.ParseInt(cleaned[:digits], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("size %q is not a valid integer", value)
+	}
+	multiplier, ok := byteSizeMultiplier(cleaned[digits:])
+	if !ok {
+		return 0, fmt.Errorf("size %q has an unsupported unit", value)
+	}
+	// Dividing the bound by the multiplier first rejects any value whose scaled
+	// result would exceed the bound, and guarantees the multiply below overflows
+	// only for values already rejected above.
+	if size > sandboxMaxTmpfsBytes/multiplier {
+		return 0, fmt.Errorf("size %q exceeds the maximum of %d bytes", value, sandboxMaxTmpfsBytes)
+	}
+	size *= multiplier
+	if size <= 0 {
+		return 0, fmt.Errorf("size %q must be greater than zero", value)
+	}
+	return size, nil
+}
+
+// byteSizeMultiplier maps a Docker RAM unit suffix to its binary multiplier.
+func byteSizeMultiplier(unit string) (int64, bool) {
+	switch strings.ToLower(unit) {
+	case "", "b":
+		return 1, true
+	case "k", "kb", "kib":
+		return 1024, true
+	case "m", "mb", "mib":
+		return 1024 * 1024, true
+	case "g", "gb", "gib":
+		return 1024 * 1024 * 1024, true
+	case "t", "tb", "tib":
+		return 1024 * 1024 * 1024 * 1024, true
+	default:
+		return 0, false
+	}
+}
+
 func dockerMounts(specs []MountSpec) ([]mount.Mount, error) {
 	if len(specs) == 0 {
 		return nil, nil
 	}
 	out := make([]mount.Mount, 0, len(specs))
+	targets := make(map[string]int, len(specs))
 	for i, spec := range specs {
-		if strings.TrimSpace(spec.Target) == "" {
+		target := strings.TrimSpace(spec.Target)
+		if err := requireNoControlCharacters(fmt.Sprintf("mount %d target", i), spec.Target); err != nil {
+			return nil, err
+		}
+		if target == "" {
 			return nil, fmt.Errorf("mount %d: target is required", i)
 		}
+		if !isAbsoluteCleanPath(target) {
+			return nil, fmt.Errorf("mount %d: target %q must be an absolute cleaned path", i, spec.Target)
+		}
+		if isProtectedPath(target, sandboxProtectedPaths) {
+			return nil, fmt.Errorf("mount %d: target %q is a protected path", i, target)
+		}
+		for existing := range targets {
+			if targetsConflict(existing, target) {
+				return nil, fmt.Errorf("mount %d: target %q conflicts with mount %d target %q", i, target, targets[existing], existing)
+			}
+		}
+		targets[target] = i
+
 		switch spec.Type {
 		case MountBind:
-			if strings.TrimSpace(spec.Source) == "" {
+			source := strings.TrimSpace(spec.Source)
+			if err := requireNoControlCharacters(fmt.Sprintf("mount %d bind source", i), spec.Source); err != nil {
+				return nil, err
+			}
+			if source == "" {
 				return nil, fmt.Errorf("mount %d: bind source is required", i)
+			}
+			if !spec.ReadOnly {
+				return nil, fmt.Errorf("mount %d: bind mounts must be read-only", i)
+			}
+			if strings.EqualFold(pathExtension(baseName(source)), ".sock") {
+				return nil, fmt.Errorf("mount %d: bind source %q is a unix socket path", i, source)
 			}
 			if spec.BindPropagation != "" && spec.BindPropagation != "private" && spec.BindPropagation != "rprivate" {
 				return nil, fmt.Errorf("mount %d: unsupported bind propagation %q", i, spec.BindPropagation)
@@ -512,26 +916,41 @@ func dockerMounts(specs []MountSpec) ([]mount.Mount, error) {
 			out = append(out, mount.Mount{
 				Type:     mount.TypeBind,
 				Source:   spec.Source,
-				Target:   spec.Target,
+				Target:   target,
 				ReadOnly: spec.ReadOnly,
 				BindOptions: &mount.BindOptions{
 					Propagation: mount.Propagation(spec.BindPropagation),
 				},
 			})
 		case MountVolume:
-			if strings.TrimSpace(spec.Source) == "" {
+			source := strings.TrimSpace(spec.Source)
+			if err := requireNoControlCharacters(fmt.Sprintf("mount %d volume source", i), spec.Source); err != nil {
+				return nil, err
+			}
+			if source == "" {
 				return nil, fmt.Errorf("mount %d: volume source is required", i)
+			}
+			if !spec.ReadOnly {
+				return nil, fmt.Errorf("mount %d: volume mounts must be read-only", i)
 			}
 			out = append(out, mount.Mount{
 				Type:     mount.TypeVolume,
 				Source:   spec.Source,
-				Target:   spec.Target,
+				Target:   target,
 				ReadOnly: spec.ReadOnly,
 			})
 		case MountTmpfs:
+			// A mount-form tmpfs must declare a positive bounded size: zero
+			// means an unbounded writable tmpfs in the container mount table.
+			if spec.TmpfsSizeBytes <= 0 {
+				return nil, fmt.Errorf("mount %d: tmpfs size must be greater than zero", i)
+			}
+			if spec.TmpfsSizeBytes > sandboxMaxTmpfsBytes {
+				return nil, fmt.Errorf("mount %d: tmpfs size %d exceeds the maximum of %d bytes", i, spec.TmpfsSizeBytes, sandboxMaxTmpfsBytes)
+			}
 			out = append(out, mount.Mount{
 				Type:   mount.TypeTmpfs,
-				Target: spec.Target,
+				Target: target,
 				TmpfsOptions: &mount.TmpfsOptions{
 					SizeBytes: spec.TmpfsSizeBytes,
 				},
@@ -541,6 +960,82 @@ func dockerMounts(specs []MountSpec) ([]mount.Mount, error) {
 		}
 	}
 	return out, nil
+}
+
+// sandboxNetworkMode normalizes the requested network mode, defaulting to no
+// network rather than inheriting the daemon default.
+func sandboxNetworkMode(requested string) string {
+	mode := strings.TrimSpace(requested)
+	if mode == "" {
+		return "none"
+	}
+	return mode
+}
+
+// isAbsoluteCleanPath reports whether value is a POSIX absolute path with no
+// redundant or traversed components.
+func isAbsoluteCleanPath(value string) bool {
+	if !strings.HasPrefix(value, "/") || strings.Contains(value, `\`) {
+		return false
+	}
+	return value == path.Clean(value)
+}
+
+// isProtectedPath reports whether target is one of the blacklisted paths.
+func isProtectedPath(target string, protected []string) bool {
+	for _, candidate := range protected {
+		if target == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+// targetsConflict reports whether two mount targets are identical or nested, so
+// a mount cannot shadow or be shadowed by another.
+func targetsConflict(existing, candidate string) bool {
+	if existing == candidate {
+		return true
+	}
+	return strings.HasPrefix(candidate, existing+"/") || strings.HasPrefix(existing, candidate+"/")
+}
+
+// baseName returns the final path element, accepting both separators because
+// mount sources are host paths.
+func baseName(value string) string {
+	trimmed := strings.TrimRight(value, `/\`)
+	if index := strings.LastIndexAny(trimmed, `/\`); index >= 0 {
+		return trimmed[index+1:]
+	}
+	return trimmed
+}
+
+// pathExtension returns the suffix of the final path element, including the dot.
+func pathExtension(name string) string {
+	if index := strings.LastIndex(name, "."); index >= 0 {
+		return name[index:]
+	}
+	return ""
+}
+
+// requireNoControlCharacters rejects control characters in values the daemon
+// interprets, so a definition cannot smuggle a control sequence to the runtime.
+func requireNoControlCharacters(label, value string) error {
+	for _, letter := range value {
+		if letter < 0x20 || letter == 0x7f {
+			return fmt.Errorf("%s must not contain control characters", label)
+		}
+	}
+	return nil
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 // StartContainer starts a created container.

@@ -1,9 +1,11 @@
 package run
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -70,7 +72,7 @@ func (r *Run) reconcileResources(ctx context.Context, cleanup ResourceCleanupFun
 	}
 
 	var errs []error
-	for _, resource := range resources {
+	for _, resource := range cleanupOrder(resources) {
 		kind := resource.Kind
 		if err := r.MarkResourceRemovalStarted(ctx, kind, resource.Key); err != nil {
 			errs = append(errs, fmt.Errorf("record cleanup start %s %s: %w", resource.Kind, resource.Key, err))
@@ -88,6 +90,35 @@ func (r *Run) reconcileResources(ctx context.Context, cleanup ResourceCleanupFun
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// cleanupOrder returns resources in dependency order. Runtime-owned objects
+// are dependencies, not peers: a container must be removed before its network,
+// and a network before any volume that only it exposed to that container.
+// Within a dependency class, the newest ledger entry is reconciled first so a
+// layered or retried dependency releases the most recently acquired object.
+func cleanupOrder(resources []Resource) []Resource {
+	ordered := slices.Clone(resources)
+	slices.Reverse(ordered)
+	slices.SortStableFunc(ordered, func(a, b Resource) int {
+		return cmp.Compare(cleanupKindPriority(a.Kind), cleanupKindPriority(b.Kind))
+	})
+	return ordered
+}
+
+func cleanupKindPriority(kind ResourceKind) int {
+	switch kind {
+	case ResourceContainer:
+		return 0
+	case ResourceNetwork:
+		return 1
+	case ResourceVolume:
+		return 2
+	case ResourceImage:
+		return 3
+	default:
+		return 4
+	}
 }
 
 func (r *Run) stopHeartbeat() error {

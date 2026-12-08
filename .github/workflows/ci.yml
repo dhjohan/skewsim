@@ -42,12 +42,12 @@ jobs:
         run: go test -race ./...
 
       - name: Repeat snapshot and gate tests
-        run: go test -count=5 ./internal/source ./internal/gate ./internal/run
+        run: go test -count=5 ./internal/source ./internal/gate ./internal/run ./internal/sandbox
 
-      - name: Docker runtime integration
+      - name: Docker runtime and sandbox integration
         env:
           SKEWSIM_TEST_DOCKER: "1"
-        run: go test -v ./internal/oci -run 'TestDockerRuntime.*'
+        run: go test -v ./internal/oci ./internal/sandbox -run 'TestDocker'
 
       - name: Build static Linux binary
         run: |

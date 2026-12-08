@@ -48,7 +48,9 @@ Resource ledger entries use:
 1. Privileged containers are rejected by the transport boundary.
 2. Host network mode is rejected.
 3. Bind mount propagation is limited to `private` and `rprivate`.
-4. `no-new-privileges:true` is added unless a caller explicitly supplied it.
+4. `no-new-privileges:true` is required. Phase 2 Step 3 removed the previous
+   implicit injection: hardening is never added silently, and a caller that does
+   not request it receives a sandbox policy violation.
 5. Image references are resolved and verified by requested platform.
 6. Image digests are resolved for the requested reference, not the first
    repository digest.

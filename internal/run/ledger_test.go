@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -301,6 +302,40 @@ func TestRunWorkPathRejectsTraversal(t *testing.T) {
 	}
 	if !strings.HasPrefix(workPath, activeRun.WorkDir()) {
 		t.Errorf("work path %q escapes %q", workPath, activeRun.WorkDir())
+	}
+}
+
+func TestCloseReconcilesDependenciesBeforeDependents(t *testing.T) {
+	activeRun := newTestRun(t)
+	ctx := t.Context()
+	resources := []run.Resource{
+		{Kind: run.ResourceNetwork, Key: "network-one"},
+		{Kind: run.ResourceContainer, Key: "container-one"},
+		{Kind: run.ResourceNetwork, Key: "network-two"},
+	}
+	for _, resource := range resources {
+		if err := activeRun.AddResource(ctx, resource); err != nil {
+			t.Fatalf("AddResource %s: %v", resource.Key, err)
+		}
+	}
+
+	var removed []string
+	activeRun.SetResourceCleanup(func(_ context.Context, resource run.Resource) error {
+		removed = append(removed, string(resource.Kind)+"/"+resource.Key)
+		return nil
+	})
+
+	if err := activeRun.Close(ctx, run.LeaseCompleted); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	want := []string{
+		"container/container-one",
+		"network/network-two",
+		"network/network-one",
+	}
+	if !slices.Equal(removed, want) {
+		t.Errorf("cleanup order = %v, want %v", removed, want)
 	}
 }
 
