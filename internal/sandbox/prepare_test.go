@@ -151,6 +151,11 @@ func (f *fakeRuntime) WaitContainer(_ context.Context, id string) (oci.Container
 	return oci.ContainerResult{}, nil
 }
 
+func (f *fakeRuntime) ReadContainerLogs(_ context.Context, id string, _ oci.LogOptions) (oci.ContainerLogs, error) {
+	f.record("read-container-logs")
+	return oci.ContainerLogs{}, nil
+}
+
 func (f *fakeRuntime) StopContainer(_ context.Context, id string, _ time.Duration) error {
 	f.stoppedContainers = append(f.stoppedContainers, id)
 	f.record("stop-container")

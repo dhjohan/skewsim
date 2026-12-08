@@ -10,3 +10,4 @@
 - [0010 — Run lifecycle and runtime safety remediation](0010-run-and-runtime-safety-remediation.md)
 - [0011 — Docker SDK modularization](0011-docker-sdk-modularization.md)
 - [0012 — Hardened sandbox policy](0012-hardened-sandbox-policy.md)
+- [0013 — Controlled execution and evidence semantics](0013-controlled-execution-and-evidence.md)

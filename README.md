@@ -3,10 +3,10 @@
 Cross-Commit Rolling-Deploy Version-Skew Simulator.
 
 The CLI currently implements **Phase 1: contracts, zero-destructive Git
-snapshots, and the Tier 0 diff gate**. Phase 2 also has an internal hardened
-sandbox policy foundation. It is **not** wired into the CLI to execute
-repository code, Docker, PostgreSQL, migrations, or the version-skew runtime
-matrix yet.
+snapshots, and the Tier 0 diff gate**. Phase 2 also has internal hardened
+sandbox policy and controlled execution foundations. They are **not** wired
+into the CLI to execute repository code, Docker, PostgreSQL, migrations, or
+the version-skew runtime matrix yet.
 
 A schema-relevant change produces `RUN_REQUIRED`, never `PASS`.
 
@@ -194,6 +194,25 @@ The hardened sandbox layer currently:
 It does **not** execute repository commands, verify runtime compatibility, or
 emit a compatibility `PASS`.
 
+## Phase 2 controlled execution
+
+The execution and evidence contract is documented in
+[`docs/execution-lifecycle.md`](docs/execution-lifecycle.md).
+
+`internal/execution` runs one command inside one hardened sandbox under
+supervision and returns a classified outcome plus bounded evidence:
+
+- `completed`, `nonzero-exit` — the container ran and its exit status was
+  observed;
+- `timed-out`, `cancelled`, `heartbeat-lost`, `infrastructure-error` — states
+  in which no usable execution result exists.
+
+Exit code zero is execution evidence, never a compatibility verdict. A lost
+lease, an expired budget, a cancelled caller, a daemon outage, and unreadable
+logs are all distinct from a nonzero workload exit, and no outcome path can
+produce a verdict field. `Execute` never closes the run; the caller's
+`Run.Close` reconciles every created resource.
+
 By default:
 
 - Durable run records use the platform state/config directory under
@@ -226,7 +245,7 @@ Phase 1 tests use real Git repositories. On hosted Linux CI they run with real
 Docker sandbox integration tests are gated and require a Linux host with Docker:
 
 ```bash
-SKEWSIM_TEST_DOCKER=1 go test -v ./internal/oci ./internal/sandbox -run TestDocker
+SKEWSIM_TEST_DOCKER=1 go test -v ./internal/oci ./internal/sandbox ./internal/execution -run TestDocker
 ```
 
 These tests prove container hardening invariants. They do not claim production
@@ -249,6 +268,7 @@ Phase 1 does not implement:
 - MCP tasks, hooks, or GitHub Actions.
 - Go, Python, Node, or other application verification.
 
-The Phase 2 sandbox layer prepares hardened container infrastructure only. It
-does not execute repository code, interpret application results, or verify
-compatibility.
+The Phase 2 sandbox and execution layers prepare hardened container
+infrastructure and run one supervised command per sandbox. They do not
+interpret application results, verify compatibility, or emit a compatibility
+`PASS`.

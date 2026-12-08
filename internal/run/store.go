@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Status values are persisted before the equivalent report is emitted.
@@ -225,6 +227,11 @@ func (s *Store) Open(ctx context.Context, runID string) (*Run, error) {
 // Run is the durable record for one skewsim invocation. Mutable filesystem
 // locations are private; exported accessors provide read-only paths so callers
 // cannot redirect cleanup or persisted files outside the run directory.
+//
+// Lock order: heartbeatMu before leaseMu. StartHeartbeat holds heartbeatMu
+// across its lease validation and initial write, so any code path that needs
+// both must acquire heartbeatMu first. No path acquires leaseMu (or ledgerMu)
+// and then heartbeatMu, so lock inversion is impossible.
 type Run struct {
 	store       *Store
 	mu          sync.Mutex
@@ -272,6 +279,88 @@ func (r *Run) WriteJSON(name string, value any) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return writeJSON(filepath.Join(r.stateDir, name), value)
+}
+
+// MaxArtifactBytes bounds one artifact. Run evidence (diffs, logs, reports) is
+// small relative to the state volume, so this only rejects a runaway producer
+// that would otherwise exhaust the disk holding the durable run records.
+const MaxArtifactBytes = 16 << 20
+
+// RunRecordFileName is the authoritative run record. It is written only by the
+// run state machine; WriteArtifact refuses this name so evidence can never
+// clobber the audit record.
+const RunRecordFileName = "run.json"
+
+// ArtifactNameRunes bounds an artifact file name, matching the identifier limit
+// used elsewhere in this package.
+const ArtifactNameRunes = 512
+
+// WriteArtifact stores one run artifact inside the private state directory.
+//
+// The name must be a simple base file name: separators, traversal, absolute
+// paths, and control characters are rejected so the artifact can never escape
+// the run's StateDir. The requested mode is narrowed to owner-only permissions,
+// so an artifact is never group- or world-readable even if a caller asks for
+// it. The write is atomic (temp file plus rename inside StateDir), matching
+// writeJSON, so a crash cannot leave a half-written artifact behind.
+func (r *Run) WriteArtifact(name string, data []byte, mode fs.FileMode) error {
+	if err := validateArtifactName(name); err != nil {
+		return fmt.Errorf("artifact name: %w", err)
+	}
+	if len(data) > MaxArtifactBytes {
+		return fmt.Errorf("artifact %q is %d bytes, exceeds %d byte limit", name, len(data), MaxArtifactBytes)
+	}
+	path, err := r.artifactPath(name)
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return atomicWrite(path, data, normalizeArtifactMode(mode))
+}
+
+// artifactPath resolves an artifact name inside StateDir and refuses any result
+// that is not a direct child of it.
+func (r *Run) artifactPath(name string) (string, error) {
+	target := filepath.Join(r.stateDir, name)
+	if filepath.Dir(target) != filepath.Clean(r.stateDir) {
+		return "", fmt.Errorf("artifact %q escapes the run state directory", name)
+	}
+	return target, nil
+}
+
+// validateArtifactName accepts only a simple base file name. Authoritative run
+// records (run.json, lease.json, resources.json) are owned by the run state
+// machine and are rejected here so an artifact can never overwrite the durable
+// audit record.
+func validateArtifactName(name string) error {
+	if utf8.RuneCountInString(name) > ArtifactNameRunes {
+		return fmt.Errorf("must not exceed %d characters", ArtifactNameRunes)
+	}
+	if !utf8.ValidString(name) {
+		return errors.New("must be valid UTF-8")
+	}
+	if filepath.IsAbs(name) {
+		return errors.New("must not be an absolute path")
+	}
+	switch name {
+	case RunRecordFileName, LeaseFileName, ResourceLedgerFileName:
+		return fmt.Errorf("%s is the authoritative run record and must not be written as an artifact", name)
+	}
+	return validateStateFileName(name)
+}
+
+// normalizeArtifactMode keeps only owner permission bits and substitutes a
+// sane default when none were requested. Group and other bits are always
+// dropped: artifacts may contain repository content and must stay private to
+// the run owner.
+func normalizeArtifactMode(mode fs.FileMode) fs.FileMode {
+	owner := mode.Perm() & 0o700
+	if owner == 0 {
+		owner = 0o600
+	}
+	return owner
 }
 
 // Transition updates persisted status and appends a phase completion event.

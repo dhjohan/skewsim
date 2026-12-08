@@ -101,6 +101,9 @@ active -> completing -> completed
 Rules:
 
 - A heartbeat updates `heartbeatAt` atomically.
+- `StartHeartbeat` is one atomic operation: duplicate starts, terminal leases,
+  and invalid intervals are rejected before any goroutine exists (lock order:
+  `heartbeatMu` before `leaseMu`).
 - `StartHeartbeat` runs a separate ticker and is stopped explicitly.
 - Heartbeats are ignored after a terminal lease state.
 - Terminal states cannot be reopened.
@@ -137,7 +140,13 @@ Future phases must:
 
 - Ledger persistence failure prevents further resource creation.
 - Heartbeat write failure stops the heartbeat goroutine and is surfaced to the
-  caller.
+  caller exactly once on `Heartbeat.Failures()`, wrapping `run.ErrHeartbeatLost`.
+  An orchestrator must treat it as a lease failure and cancel its derived run
+  context; `internal/execution` does this.
+- `Run.WriteArtifact` stores bounded, owner-only evidence inside the run state
+  directory and refuses the authoritative record names (`run.json`,
+  `lease.json`, `resources.json`), so artifacts can never overwrite the audit
+  record.
 - Report write failure attempts to mark the lease failed.
 - Cancellation must still attempt to persist a terminal lease using a detached,
   bounded context.

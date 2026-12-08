@@ -183,6 +183,24 @@ type ContainerResult struct {
 	Error     string
 }
 
+// LogOptions bounds a container log read.
+type LogOptions struct {
+	// MaxBytesPerStream is the maximum number of bytes captured from each of
+	// stdout and stderr. It must be greater than zero so a caller can never
+	// request an unbounded read.
+	MaxBytesPerStream int64
+}
+
+// ContainerLogs holds captured container output. Stdout and Stderr stay
+// separated, and the truncation flags report whether output was dropped
+// because it exceeded the per-stream limit.
+type ContainerLogs struct {
+	Stdout          []byte
+	Stderr          []byte
+	StdoutTruncated bool
+	StderrTruncated bool
+}
+
 // Runtime is the complete OCI boundary. Docker is the first implementation;
 // Podman support must satisfy the same contract rather than leaking its API
 // through orchestration code.
@@ -202,6 +220,7 @@ type Runtime interface {
 	CreateContainer(ctx context.Context, spec ContainerSpec) (Resource, error)
 	StartContainer(ctx context.Context, id string) error
 	WaitContainer(ctx context.Context, id string) (ContainerResult, error)
+	ReadContainerLogs(ctx context.Context, id string, opts LogOptions) (ContainerLogs, error)
 	StopContainer(ctx context.Context, id string, grace time.Duration) error
 	KillContainer(ctx context.Context, id string) error
 	InspectContainer(ctx context.Context, id string) (ContainerInfo, error)
