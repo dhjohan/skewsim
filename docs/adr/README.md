@@ -11,3 +11,4 @@
 - [0011 — Docker SDK modularization](0011-docker-sdk-modularization.md)
 - [0012 — Hardened sandbox policy](0012-hardened-sandbox-policy.md)
 - [0013 — Controlled execution and evidence semantics](0013-controlled-execution-and-evidence.md)
+- [0014 — Per-run PostgreSQL service policy](0014-per-run-postgresql-service-policy.md)

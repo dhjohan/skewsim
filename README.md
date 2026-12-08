@@ -4,9 +4,9 @@ Cross-Commit Rolling-Deploy Version-Skew Simulator.
 
 The CLI currently implements **Phase 1: contracts, zero-destructive Git
 snapshots, and the Tier 0 diff gate**. Phase 2 also has internal hardened
-sandbox policy and controlled execution foundations. They are **not** wired
-into the CLI to execute repository code, Docker, PostgreSQL, migrations, or
-the version-skew runtime matrix yet.
+sandbox policy, controlled execution, and per-run PostgreSQL service
+foundations. They are **not** wired into the CLI to execute repository code,
+Docker, PostgreSQL, migrations, or the version-skew runtime matrix yet.
 
 A schema-relevant change produces `RUN_REQUIRED`, never `PASS`.
 
@@ -226,6 +226,27 @@ Run directories are created with `0700`, and report/event files are created with
 Cleanup is idempotent and runs on success, failure, cancellation, and panic
 recovery.
 
+## Phase 2 PostgreSQL service policy
+
+The per-run database service policy is documented in
+[`docs/adr/0014-per-run-postgresql-service-policy.md`](docs/adr/0014-per-run-postgresql-service-policy.md).
+
+`internal/database` starts one digest-pinned PostgreSQL service per run as
+trusted infrastructure, separate from the untrusted build sandbox:
+
+- non-root `999:999`, read-only root filesystem, all capabilities dropped,
+  bounded CPU/memory/PIDs, and no published ports;
+- per-run bridge network that is routable from the orchestrator but publishes
+  nothing and never uses host networking;
+- a bounded tmpfs data directory the uid-999 process owns, because the frozen
+  OCI contract rejects every writable mount;
+- credentials generated with `crypto/rand`, injected only through the official
+  image's documented variables, and never written to any artifact, report,
+  ledger entry, or error string;
+- readiness proven by a real SQL connection, never a shell-out;
+- failures classified in the package's own stable vocabulary, never as new OCI
+  failure kinds, and never as compatibility results.
+
 ## Development
 
 Run the full Phase 1 gate locally:
@@ -245,7 +266,7 @@ Phase 1 tests use real Git repositories. On hosted Linux CI they run with real
 Docker sandbox integration tests are gated and require a Linux host with Docker:
 
 ```bash
-SKEWSIM_TEST_DOCKER=1 go test -v ./internal/oci ./internal/sandbox ./internal/execution -run TestDocker
+SKEWSIM_TEST_DOCKER=1 go test -v ./internal/oci ./internal/sandbox ./internal/execution ./internal/database -run TestDocker
 ```
 
 These tests prove container hardening invariants. They do not claim production
@@ -262,13 +283,13 @@ container parity.
 Phase 1 does not implement:
 
 - CLI wiring for runtime execution of the version-skew matrix.
-- PostgreSQL containers, migrations, roles, templates, or lock probes.
+- Migrations, roles, templates, or lock probes.
 - ORM adapters.
 - Dependency builds or caching.
 - MCP tasks, hooks, or GitHub Actions.
 - Go, Python, Node, or other application verification.
 
-The Phase 2 sandbox and execution layers prepare hardened container
-infrastructure and run one supervised command per sandbox. They do not
-interpret application results, verify compatibility, or emit a compatibility
-`PASS`.
+The Phase 2 sandbox, execution, and database layers prepare hardened
+container infrastructure, run one supervised command per sandbox, and start
+one per-run PostgreSQL service. They do not interpret application results,
+verify compatibility, or emit a compatibility `PASS`.
