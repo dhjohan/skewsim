@@ -157,7 +157,13 @@ report that honestly instead of claiming coverage. Windows also rejects
    output. No "trust me" summaries.
 4. **Do not commit, push, switch branches, or run Docker** unless the task
    explicitly says so. Preserve all pre-existing uncommitted work.
-5. **Falsify before claiming.** For every new safety invariant, test the
+5. **One agent per scope.** Never run two agents that can write the same
+   files. If a delegated agent is interrupted or never reports, inspect the
+   working tree before relaunching: if another agent's partial work exists,
+   either resume that same agent's scope or discard the partial work
+   explicitly — never let two agents edit the same tree concurrently. Two
+   concurrent writers destroyed a milestone once; the cost was hours.
+6. **Falsify before claiming.** For every new safety invariant, test the
    failure mode it prevents. Mutation-check critical tests (re-introduce the
    bug, watch the test fail, revert).
 
