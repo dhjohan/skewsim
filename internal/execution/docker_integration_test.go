@@ -112,6 +112,14 @@ func TestDockerExecutionHardenedCommandIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	// The run state machine only allows SANDBOX_PREPARING from SNAPSHOT_READY or
+	// GATING, so the orchestrator advances the run before execution starts.
+	// This integration test models that flow instead of loosening the machine.
+	for _, status := range []string{run.StateSnapshotting, run.StateSnapshotReady} {
+		if err := activeRun.Transition(context.Background(), status); err != nil {
+			t.Fatalf("Transition(%s): %v", status, err)
+		}
+	}
 
 	// The caller owns reconciliation; the cleanup hook mirrors the one
 	// internal/sandbox's own integration test registers.

@@ -270,8 +270,10 @@ func logTestContainerSpec(name, image string, command []string) oci.ContainerSpe
 		CapDrop:        []string{"ALL"},
 		SecurityOpt:    []string{"no-new-privileges:true"},
 		Command:        command,
+		CPUs:           0.5,
 		MemoryBytes:    64 * 1024 * 1024,
 		PidsLimit:      128,
+		Tmpfs:          map[string]string{"/tmp": "size=64m,noexec,nosuid,nodev"},
 	}
 }
 
