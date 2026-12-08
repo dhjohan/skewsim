@@ -113,7 +113,9 @@ Rules:
 
 1. Set lease state to `completing`.
 2. Reconcile all outstanding resources through the injected
-   `ResourceCleanupFunc`, in ledger order.
+   `ResourceCleanupFunc`, in dependency order: containers, then networks,
+   then volumes, then images. Within a dependency class, the newest ledger
+   entry is reconciled first.
 3. Stop the heartbeat goroutine.
 4. Remove transient work.
 5. Persist `completed`, `failed`, or `cancelled`.

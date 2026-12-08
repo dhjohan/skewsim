@@ -2,9 +2,11 @@
 
 Cross-Commit Rolling-Deploy Version-Skew Simulator.
 
-This repository currently implements **Phase 1: contracts, zero-destructive Git
-snapshots, and the Tier 0 diff gate**. It does **not** execute Docker,
-PostgreSQL, migrations, or the version-skew runtime matrix yet.
+The CLI currently implements **Phase 1: contracts, zero-destructive Git
+snapshots, and the Tier 0 diff gate**. Phase 2 also has an internal hardened
+sandbox policy foundation. It is **not** wired into the CLI to execute
+repository code, Docker, PostgreSQL, migrations, or the version-skew runtime
+matrix yet.
 
 A schema-relevant change produces `RUN_REQUIRED`, never `PASS`.
 
@@ -174,6 +176,24 @@ Important report fields:
 The durable run-state, resource-ledger, and lease contract is documented in
 [`docs/run-lifecycle.md`](docs/run-lifecycle.md).
 
+## Phase 2 sandbox policy
+
+The sandbox policy contract is documented in
+[`docs/sandbox-security.md`](docs/sandbox-security.md).
+
+The hardened sandbox layer currently:
+
+- compiles a `SandboxSpec` into a fully hardened non-root container;
+- keeps source and shared caches read-only;
+- uses bounded writable `/tmp` and `/workspace/scratch`;
+- never inherits the host environment;
+- creates a per-run internal network;
+- records all created resources in the durable ledger;
+- reconciles cleanup in dependency order.
+
+It does **not** execute repository commands, verify runtime compatibility, or
+emit a compatibility `PASS`.
+
 By default:
 
 - Durable run records use the platform state/config directory under
@@ -203,6 +223,15 @@ go build ./cmd/skewsim
 Phase 1 tests use real Git repositories. On hosted Linux CI they run with real
 `git`; no Docker daemon is required.
 
+Docker sandbox integration tests are gated and require a Linux host with Docker:
+
+```bash
+SKEWSIM_TEST_DOCKER=1 go test -v ./internal/oci ./internal/sandbox -run TestDocker
+```
+
+These tests prove container hardening invariants. They do not claim production
+rootless readiness unless the strict readiness policy also passes.
+
 ## Platform support
 
 The implementation target is Linux. The Go code compiles on Windows and macOS,
@@ -213,9 +242,13 @@ container parity.
 
 Phase 1 does not implement:
 
-- Runtime execution of the version-skew matrix.
+- CLI wiring for runtime execution of the version-skew matrix.
 - PostgreSQL containers, migrations, roles, templates, or lock probes.
 - ORM adapters.
 - Dependency builds or caching.
 - MCP tasks, hooks, or GitHub Actions.
 - Go, Python, Node, or other application verification.
+
+The Phase 2 sandbox layer prepares hardened container infrastructure only. It
+does not execute repository code, interpret application results, or verify
+compatibility.
