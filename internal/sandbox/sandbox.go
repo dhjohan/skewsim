@@ -356,13 +356,28 @@ func validateCommand(command, entrypoint []string) error {
 		return errors.New("command or entrypoint is required")
 	}
 	for i, argument := range command {
-		if err := requireNoControlCharacters(fmt.Sprintf("command argument %d", i), argument); err != nil {
+		if err := requireNoShellControlCharacters(fmt.Sprintf("command argument %d", i), argument); err != nil {
 			return err
 		}
 	}
 	for i, argument := range entrypoint {
-		if err := requireNoControlCharacters(fmt.Sprintf("entrypoint argument %d", i), argument); err != nil {
+		if err := requireNoShellControlCharacters(fmt.Sprintf("entrypoint argument %d", i), argument); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// requireNoShellControlCharacters allows only newlines and tabs inside shell
+// payloads. A multi-line shell script is a valid command, while every other
+// control character remains a sandbox policy violation.
+func requireNoShellControlCharacters(label, value string) error {
+	for _, letter := range value {
+		if letter == '\n' || letter == '\t' {
+			continue
+		}
+		if letter < 0x20 || letter == 0x7f {
+			return fmt.Errorf("%s must not contain control characters other than newline and tab", label)
 		}
 	}
 	return nil

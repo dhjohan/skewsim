@@ -365,6 +365,12 @@ func TestValidateAcceptsHardenedVariants(t *testing.T) {
 			},
 		},
 		{
+			name: "multi-line shell command",
+			mutate: func(s *sandbox.SandboxSpec) {
+				s.Command = []string{"/bin/sh", "-c", "printf first\\nprintf second\\n"}
+			},
+		},
+		{
 			name: "working directory is the source root",
 			mutate: func(s *sandbox.SandboxSpec) {
 				s.WorkingDir = "/workspace/source"

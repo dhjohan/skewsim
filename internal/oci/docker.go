@@ -576,12 +576,12 @@ func validateContainerIdentity(spec ContainerSpec) error {
 		return errors.New("container image is required")
 	}
 	for i, argument := range spec.Command {
-		if err := requireNoControlCharacters(fmt.Sprintf("command argument %d", i), argument); err != nil {
+		if err := requireNoShellControlCharacters(fmt.Sprintf("command argument %d", i), argument); err != nil {
 			return err
 		}
 	}
 	for i, argument := range spec.Entrypoint {
-		if err := requireNoControlCharacters(fmt.Sprintf("entrypoint argument %d", i), argument); err != nil {
+		if err := requireNoShellControlCharacters(fmt.Sprintf("entrypoint argument %d", i), argument); err != nil {
 			return err
 		}
 	}
@@ -1024,6 +1024,21 @@ func requireNoControlCharacters(label, value string) error {
 	for _, letter := range value {
 		if letter < 0x20 || letter == 0x7f {
 			return fmt.Errorf("%s must not contain control characters", label)
+		}
+	}
+	return nil
+}
+
+// requireNoShellControlCharacters permits newlines and tabs in command and
+// entrypoint payloads, because a shell script may legitimately span lines. It
+// still rejects NUL and every other runtime-interpretable control character.
+func requireNoShellControlCharacters(label, value string) error {
+	for _, letter := range value {
+		if letter == '\n' || letter == '\t' {
+			continue
+		}
+		if letter < 0x20 || letter == 0x7f {
+			return fmt.Errorf("%s must not contain control characters other than newline and tab", label)
 		}
 	}
 	return nil
