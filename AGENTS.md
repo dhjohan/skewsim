@@ -170,7 +170,7 @@ report that honestly instead of claiming coverage. Windows also rejects
 ## Roadmap state
 
 - Phase 1: done (v0.1.0-phase1).
-- Phase 2: run/OCI/sandbox/execution foundations done; per-run PostgreSQL
-  service infrastructure (`internal/database`) in progress; the 2×2
-  cross-commit matrix with truthful compatibility verdicts is the next major
-  milestone.
+- Phase 2: run/OCI/sandbox/execution foundations and per-run PostgreSQL
+  service infrastructure (`internal/database`) are done and green on Linux CI.
+  The 2×2 cross-commit matrix with truthful compatibility verdicts is the next
+  major milestone.
